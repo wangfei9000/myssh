@@ -1,0 +1,17 @@
+# cp server.example.toml server.toml
+# ./scripts/run.sh server
+
+id_server = ""
+relay_server = ""
+key = ""
+
+# 留空则首次启动自动生成并写入 .myssh_agent/identity.json
+id = ""
+
+# 控制端连接密码（不是 SSH 密码）
+password = ""
+
+forward_host = "127.0.0.1"
+forward_port = 22
+
+# state_dir = "./.myssh_agent"

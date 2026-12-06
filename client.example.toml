@@ -1,0 +1,18 @@
+# cp client.example.toml client.toml
+# ./scripts/run.sh
+
+mode = "peer"   # peer | direct
+
+peer_id = ""
+password = ""          # agent 连接密码
+id_server = ""
+relay_server = ""
+key = ""
+remote_host = "127.0.0.1"
+remote_port = 22
+
+host = "127.0.0.1"     # mode=direct
+port = 22
+
+ssh_user = ""
+ssh_password = ""      # SSH 密码

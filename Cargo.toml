@@ -1,0 +1,38 @@
+[workspace]
+members = [".", "hbb/rd_net"]
+
+[package]
+name = "myssh"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "myssh"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+bytes = "1"
+env_logger = "0.11"
+futures = "0.3"
+libc = "0.2"
+log = "0.4"
+# Same source as rustdesk hbb_common — RegisterPk uuid must match prior hbbs binding.
+machine-uid = { git = "https://github.com/rustdesk-org/machine-uid" }
+protobuf = { version = "3.7", features = ["with-bytes"] }
+rand = "0.8"
+rd_net = { path = "hbb/rd_net" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sodiumoxide = "0.2"
+ssh2 = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["codec"] }
+toml = "0.8"
+uuid = { version = "1", features = ["v4"] }
+whoami = "1.5"
+
+[build-dependencies]
+protobuf-codegen = { version = "3.7" }

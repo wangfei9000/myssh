@@ -1,0 +1,555 @@
+//! Headless RustDesk PORT_FORWARD client (no Flutter/Sciter).
+//!
+//! Mirrors the control-side path in:
+//! - `src/port_forward.rs` — `listen` → accept → `connect_and_login` → `set_raw` → `run_forward`
+//! - `src/client.rs` — force-relay subset of `Client::start` / `request_relay` / `create_relay` /
+//!   `secure_connection`
+//!
+//! Intentionally omitted (UI / heavy paths): punch hole races, WebRTC, KCP, mux, 2FA prompts,
+//! trusted-devices UI, SOCKS/WS proxy.
+
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use crate::hbb::constants::{CONNECT_TIMEOUT, READ_TIMEOUT, RELAY_PORT, RENDEZVOUS_PORT};
+use crate::hbb::message_proto::{
+    login_response, message, Hash, LoginRequest, Message, PortForward, PublicKey, SignedId,
+};
+use crate::hbb::rendezvous_proto::{
+    punch_hole_response, rendezvous_message, ConnType, IdPk, KeyExchange, NatType,
+    PunchHoleRequest, RendezvousMessage, RequestRelay,
+};
+use crate::hbb::util::{hostname, timeout};
+use bytes::Bytes;
+use futures::{SinkExt, StreamExt};
+use protobuf::Message as _;
+use rd_net::{
+    socket_client::{check_port, connect_tcp},
+    tcp::{self, KxTranscript},
+    Stream,
+};
+use sha2::{Digest, Sha256};
+use sodiumoxide::crypto::{box_, secretbox, sign};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_util::codec::{BytesCodec, Framed};
+use uuid::Uuid;
+
+const VERSION: &str = "1.4.0";
+const MY_ID: &str = "myssh-controller";
+
+#[derive(Clone, Debug)]
+pub(crate) struct ConnectOptions {
+    pub peer_id: String,
+    /// RustDesk connection password (not SSH password).
+    pub password: String,
+    pub id_server: String,
+    pub relay_server: String,
+    pub key: String,
+    pub remote_host: String,
+    pub remote_port: i32,
+}
+
+impl Default for ConnectOptions {
+    fn default() -> Self {
+        Self {
+            peer_id: String::new(),
+            password: String::new(),
+            id_server: String::new(),
+            relay_server: String::new(),
+            key: String::new(),
+            remote_host: "127.0.0.1".to_owned(),
+            remote_port: 22,
+        }
+    }
+}
+
+/// Same shape as `port_forward::listen` without UI: bind `127.0.0.1:0`, on first accept run
+/// `connect_and_login` then `run_forward`. Returns the local address for ssh2.
+pub(crate) async fn open_port_forward(opts: ConnectOptions) -> Result<String> {
+    let _ = sodiumoxide::init();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    log::info!("listening on {:?}", addr);
+
+    tokio::spawn(async move {
+        match listener.accept().await {
+            Ok((forward, peer_addr)) => {
+                log::info!("new connection from {:?}", peer_addr);
+                let mut forward = Framed::new(forward, BytesCodec::new());
+                match connect_and_login(&opts, &mut forward).await {
+                    Ok(Some(stream)) => {
+                        if let Err(e) = run_forward(forward, stream).await {
+                            log::warn!("port forward ended: {e}");
+                        }
+                        log::info!("connection from {:?} closed", peer_addr);
+                    }
+                    Ok(None) => log::warn!("port forward login aborted"),
+                    Err(e) => log::error!("connect_and_login: {e}"),
+                }
+            }
+            Err(e) => log::error!("local accept failed: {e}"),
+        }
+    });
+
+    Ok(format!("127.0.0.1:{}", addr.port()))
+}
+
+/// Headless counterpart of `port_forward::connect_and_login` (password-only, no UI channel).
+async fn connect_and_login(
+    opts: &ConnectOptions,
+    forward: &mut Framed<TcpStream, BytesCodec>,
+) -> Result<Option<Stream>> {
+    let mut stream = connect_peer_stream(opts).await?;
+    let mut buffer = Vec::new();
+
+    let deadline = std::time::Instant::now() + Duration::from_millis(READ_TIMEOUT);
+    loop {
+        if std::time::Instant::now() > deadline {
+            bail!("login timeout");
+        }
+        let remain = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis()
+            .max(1) as u64;
+
+        tokio::select! {
+            res = timeout(remain, stream.next()) => match res {
+                Err(_) => bail!("login read timeout"),
+                Ok(None) => bail!("connection closed during login"),
+                Ok(Some(Err(e))) => bail!("login read error: {e}"),
+                Ok(Some(Ok(bytes))) => {
+                    let msg = Message::parse_from_bytes(&bytes)?;
+                    match msg.union {
+                        Some(message::Union::Hash(hash)) => {
+                            send_login(&mut stream, opts, &hash).await?;
+                        }
+                        Some(message::Union::LoginResponse(lr)) => match lr.union {
+                            Some(login_response::Union::Error(err)) => bail!(err),
+                            Some(login_response::Union::PeerInfo(_)) => break,
+                            _ => {}
+                        },
+                        Some(message::Union::TestDelay(t)) => {
+                            let mut out = Message::new();
+                            out.set_test_delay(t);
+                            stream.send(&out).await?;
+                        }
+                        _ => {}
+                    }
+                }
+            },
+            res = forward.next() => {
+                // Buffer early SSH bytes while the peer login finishes (same as real client).
+                if let Some(Ok(bytes)) = res {
+                    buffer.extend(bytes);
+                } else {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    stream.set_raw();
+    if !buffer.is_empty() {
+        stream.send_bytes(buffer.into()).await?;
+    }
+    Ok(Some(stream))
+}
+
+async fn connect_peer_stream(opts: &ConnectOptions) -> Result<Stream> {
+    let rendezvous = check_port(&opts.id_server, RENDEZVOUS_PORT);
+    let mut socket = connect_tcp(&*rendezvous, CONNECT_TIMEOUT)
+        .await
+        .with_context(|| format!("connect rendezvous {rendezvous}"))?;
+
+    if !opts.key.is_empty() {
+        // Best-effort; older hbbs without key exchange still works.
+        let _ = secure_rendezvous(&mut socket, &opts.key).await;
+    }
+
+    let mut punch = RendezvousMessage::new();
+    punch.set_punch_hole_request(PunchHoleRequest {
+        id: opts.peer_id.clone(),
+        nat_type: NatType::SYMMETRIC.into(),
+        licence_key: opts.key.clone(),
+        conn_type: ConnType::PORT_FORWARD.into(),
+        version: VERSION.to_owned(),
+        force_relay: true,
+        ..Default::default()
+    });
+    socket.send(&punch).await?;
+
+    let mut signed_id_pk: Vec<u8> = Vec::new();
+    let mut relay_server = opts.relay_server.clone();
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
+    let mut got_punch = false;
+
+    loop {
+        if got_punch {
+            break;
+        }
+        if std::time::Instant::now() > deadline {
+            bail!("punch/relay timeout");
+        }
+        let remain = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .as_millis()
+            .max(1) as u64;
+        let Some(msg) = next_rendezvous(&mut socket, remain).await else {
+            continue;
+        };
+        match msg.union {
+            Some(rendezvous_message::Union::PunchHoleResponse(ph)) => {
+                if ph.socket_addr.is_empty() {
+                    if !ph.other_failure.is_empty() {
+                        bail!(ph.other_failure);
+                    }
+                    match ph.failure.enum_value() {
+                        Ok(punch_hole_response::Failure::ID_NOT_EXIST) => {
+                            bail!("ID does not exist")
+                        }
+                        Ok(punch_hole_response::Failure::OFFLINE) => {
+                            bail!("Remote desktop is offline")
+                        }
+                        Ok(punch_hole_response::Failure::LICENSE_MISMATCH) => {
+                            bail!("Key mismatch")
+                        }
+                        Ok(punch_hole_response::Failure::LICENSE_OVERUSE) => {
+                            bail!("Key overuse")
+                        }
+                        _ => bail!("punch hole failure"),
+                    }
+                }
+                signed_id_pk = ph.pk.into();
+                if !ph.relay_server.is_empty() {
+                    relay_server = ph.relay_server;
+                }
+                got_punch = true;
+            }
+            Some(rendezvous_message::Union::RelayResponse(rr)) => {
+                if !rr.refuse_reason.is_empty() {
+                    bail!(rr.refuse_reason);
+                }
+                signed_id_pk = rr.pk().into();
+                if !rr.relay_server.is_empty() {
+                    relay_server = rr.relay_server.clone();
+                }
+                let mut conn =
+                    create_relay(&opts.peer_id, rr.uuid, &relay_server, &opts.key).await?;
+                secure_peer(&opts.peer_id, signed_id_pk, &opts.key, &mut conn).await?;
+                return Ok(conn);
+            }
+            _ => {}
+        }
+    }
+
+    if relay_server.is_empty() {
+        bail!("no relay server from punch response; set relay_server");
+    }
+    let mut conn = request_relay(
+        &opts.peer_id,
+        &relay_server,
+        &rendezvous,
+        !signed_id_pk.is_empty(),
+        &opts.key,
+    )
+    .await?;
+    secure_peer(&opts.peer_id, signed_id_pk, &opts.key, &mut conn).await?;
+    Ok(conn)
+}
+
+async fn request_relay(
+    peer: &str,
+    relay_server: &str,
+    rendezvous_server: &str,
+    secure: bool,
+    key: &str,
+) -> Result<Stream> {
+    let mut last_err = anyhow!("relay request failed");
+    for i in 1..=3 {
+        let mut socket = connect_tcp(rendezvous_server, CONNECT_TIMEOUT)
+            .await
+            .with_context(|| "connect rendezvous for relay")?;
+        if !key.is_empty() {
+            let _ = secure_rendezvous(&mut socket, key).await;
+        }
+        let uuid = Uuid::new_v4().to_string();
+        log::info!("#{i} request relay uuid={uuid} relay={relay_server}");
+        let mut msg = RendezvousMessage::new();
+        // Match `Client::request_relay`: do not set conn_type on the hbbs request.
+        msg.set_request_relay(RequestRelay {
+            id: peer.to_owned(),
+            uuid: uuid.clone(),
+            relay_server: relay_server.to_owned(),
+            secure,
+            licence_key: key.to_owned(),
+            ..Default::default()
+        });
+        socket.send(&msg).await?;
+        if let Some(msg_in) = next_rendezvous(&mut socket, CONNECT_TIMEOUT).await {
+            if let Some(rendezvous_message::Union::RelayResponse(rs)) = msg_in.union {
+                if !rs.refuse_reason.is_empty() {
+                    last_err = anyhow!(rs.refuse_reason);
+                    continue;
+                }
+                return create_relay(peer, uuid, relay_server, key).await;
+            }
+        }
+        last_err = anyhow!("relay response timeout");
+    }
+    Err(last_err)
+}
+
+/// Match `Client::create_relay`: conn_type is set only when connecting to hbbr.
+async fn create_relay(peer: &str, uuid: String, relay_server: &str, key: &str) -> Result<Stream> {
+    let relay = check_port(relay_server, RELAY_PORT);
+    let mut conn = connect_tcp(&*relay, CONNECT_TIMEOUT)
+        .await
+        .with_context(|| format!("connect relay {relay}"))?;
+    let mut msg = RendezvousMessage::new();
+    msg.set_request_relay(RequestRelay {
+        licence_key: key.to_owned(),
+        id: peer.to_owned(),
+        uuid,
+        conn_type: ConnType::PORT_FORWARD.into(),
+        ..Default::default()
+    });
+    conn.send(&msg).await?;
+    Ok(conn)
+}
+
+async fn send_login(stream: &mut Stream, opts: &ConnectOptions, hash: &Hash) -> Result<()> {
+    let mut hasher = Sha256::new();
+    hasher.update(opts.password.as_bytes());
+    hasher.update(&hash.salt);
+    let first = hasher.finalize();
+    let mut hasher2 = Sha256::new();
+    hasher2.update(&first[..]);
+    hasher2.update(&hash.challenge);
+    let password = hasher2.finalize()[..].to_vec();
+
+    let lr = LoginRequest {
+        username: opts.peer_id.clone(),
+        password: password.into(),
+        my_id: MY_ID.to_owned(),
+        my_name: hostname(),
+        my_platform: std::env::consts::OS.to_owned(),
+        version: VERSION.to_owned(),
+        session_id: rand_session_id(),
+        union: Some(crate::hbb::message_proto::login_request::Union::PortForward(
+            PortForward {
+                host: opts.remote_host.clone(),
+                port: opts.remote_port,
+                multiplex: false,
+                ..Default::default()
+            },
+        )),
+        ..Default::default()
+    };
+    let mut msg = Message::new();
+    msg.set_login_request(lr);
+    stream.send(&msg).await?;
+    Ok(())
+}
+
+async fn run_forward(mut forward: Framed<TcpStream, BytesCodec>, mut stream: Stream) -> Result<()> {
+    loop {
+        tokio::select! {
+            res = forward.next() => {
+                match res {
+                    Some(Ok(bytes)) => stream.send_bytes(bytes.into()).await?,
+                    _ => break,
+                }
+            }
+            res = stream.next() => {
+                match res {
+                    Some(Ok(bytes)) => forward.send(bytes.freeze()).await?,
+                    _ => break,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn next_rendezvous(conn: &mut Stream, ms: u64) -> Option<RendezvousMessage> {
+    for _ in 0..2 {
+        if let Some(Ok(bytes)) = conn.next_timeout(ms).await {
+            if let Ok(msg) = RendezvousMessage::parse_from_bytes(&bytes) {
+                if matches!(
+                    msg.union,
+                    Some(rendezvous_message::Union::KeyExchange(_))
+                ) {
+                    continue;
+                }
+                return Some(msg);
+            }
+        }
+        break;
+    }
+    None
+}
+
+async fn secure_rendezvous(conn: &mut Stream, key: &str) -> Result<()> {
+    let Some(rs_pk) = get_rs_pk(key) else {
+        bail!("invalid rendezvous public key");
+    };
+    match timeout(READ_TIMEOUT, conn.next()).await? {
+        Some(Ok(bytes)) => {
+            if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&bytes) {
+                if let Some(rendezvous_message::Union::KeyExchange(ex)) = msg_in.union {
+                    if ex.keys.len() != 1 {
+                        bail!("invalid key exchange");
+                    }
+                    let their_pk_b = sign::verify(&ex.keys[0], &rs_pk)
+                        .map_err(|_| anyhow!("Signature mismatch in key exchange"))?;
+                    let their_pk_b =
+                        get_pk(&their_pk_b).context("Wrong their public length in key exchange")?;
+                    let (asymmetric_value, symmetric_value, box_key) =
+                        create_symmetric_key_msg(their_pk_b);
+                    let picked = tcp::kx_version_for(ex.version);
+                    let mut msg_out = RendezvousMessage::new();
+                    msg_out.set_key_exchange(KeyExchange {
+                        keys: vec![asymmetric_value.clone(), symmetric_value],
+                        version: picked,
+                        ..Default::default()
+                    });
+                    timeout(CONNECT_TIMEOUT, conn.send(&msg_out)).await??;
+                    conn.set_negotiated_key(
+                        box_key,
+                        true,
+                        &KxTranscript {
+                            initiator_pk: &asymmetric_value,
+                            responder_pk: &their_pk_b,
+                            advertised: ex.version,
+                            picked,
+                        },
+                    )?;
+                    return Ok(());
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+async fn secure_peer(
+    peer_id: &str,
+    signed_id_pk: Vec<u8>,
+    key: &str,
+    conn: &mut Stream,
+) -> Result<()> {
+    let rs_pk = get_rs_pk(if key.is_empty() {
+        // Public-server fallback key is unused for self-hosted; empty key → unsigned path.
+        ""
+    } else {
+        key
+    });
+    let mut sign_pk = None;
+    if !signed_id_pk.is_empty() {
+        if let Some(rs_pk) = rs_pk {
+            if let Ok((id, pk)) = decode_id_pk(&signed_id_pk, &rs_pk) {
+                if id == peer_id {
+                    sign_pk = Some(sign::PublicKey(pk));
+                }
+            }
+        }
+    }
+    let Some(sign_pk) = sign_pk else {
+        conn.send(&Message::new()).await?;
+        return Ok(());
+    };
+    match timeout(READ_TIMEOUT, conn.next()).await? {
+        Some(res) => {
+            let bytes = res?;
+            if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
+                if let Some(message::Union::SignedId(SignedId { id, .. })) = msg_in.union {
+                    if let Ok((id, their_pk_b, _, kx_version)) = decode_id_pk_dtls(&id, &sign_pk) {
+                        if id == peer_id {
+                            let (asymmetric_value, symmetric_value, box_key) =
+                                create_symmetric_key_msg(their_pk_b);
+                            let picked = tcp::kx_version_for(kx_version);
+                            let mut msg_out = Message::new();
+                            msg_out.set_public_key(PublicKey {
+                                asymmetric_value: asymmetric_value.clone(),
+                                symmetric_value,
+                                kx_version: picked,
+                                ..Default::default()
+                            });
+                            timeout(CONNECT_TIMEOUT, conn.send(&msg_out)).await??;
+                            conn.set_negotiated_key(
+                                box_key,
+                                true,
+                                &KxTranscript {
+                                    initiator_pk: &asymmetric_value,
+                                    responder_pk: &their_pk_b,
+                                    advertised: kx_version,
+                                    picked,
+                                },
+                            )?;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            // Fall back to non-secure.
+            let mut msg_out = Message::new();
+            msg_out.set_public_key(PublicKey::new());
+            conn.send(&msg_out).await?;
+        }
+        None => bail!("Reset by the peer during secure handshake"),
+    }
+    Ok(())
+}
+
+fn get_pk(pk: &[u8]) -> Option<[u8; 32]> {
+    if pk.len() == 32 {
+        let mut tmp = [0u8; 32];
+        tmp.copy_from_slice(pk);
+        Some(tmp)
+    } else {
+        None
+    }
+}
+
+fn get_rs_pk(str_base64: &str) -> Option<sign::PublicKey> {
+    if str_base64.is_empty() {
+        return None;
+    }
+    let pk = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, str_base64).ok()?;
+    get_pk(&pk).map(sign::PublicKey)
+}
+
+fn decode_id_pk(signed: &[u8], key: &sign::PublicKey) -> Result<(String, [u8; 32])> {
+    let (id, pk, _, _) = decode_id_pk_dtls(signed, key)?;
+    Ok((id, pk))
+}
+
+fn decode_id_pk_dtls(
+    signed: &[u8],
+    key: &sign::PublicKey,
+) -> Result<(String, [u8; 32], String, u32)> {
+    let res = IdPk::parse_from_bytes(
+        &sign::verify(signed, key).map_err(|_| anyhow!("Signature mismatch"))?,
+    )?;
+    let pk = get_pk(&res.pk).context("Wrong their public length")?;
+    Ok((res.id, pk, res.dtls_fingerprint, res.kx_version))
+}
+
+fn create_symmetric_key_msg(their_pk_b: [u8; 32]) -> (Bytes, Bytes, secretbox::Key) {
+    let their_pk_b = box_::PublicKey(their_pk_b);
+    let (our_pk_b, out_sk_b) = box_::gen_keypair();
+    let key = secretbox::gen_key();
+    let nonce = box_::Nonce([0u8; box_::NONCEBYTES]);
+    let sealed_key = box_::seal(&key.0, &nonce, &their_pk_b, &out_sk_b);
+    (Vec::from(our_pk_b.0).into(), sealed_key.into(), key)
+}
+
+fn rand_session_id() -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    Uuid::new_v4().hash(&mut h);
+    h.finish()
+}

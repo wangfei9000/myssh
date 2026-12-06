@@ -1,0 +1,3 @@
+[build]
+# Keep artifacts inside this workspace (avoid sandbox/shared CARGO_TARGET_DIR).
+target-dir = "target"
