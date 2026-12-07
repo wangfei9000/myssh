@@ -43,7 +43,6 @@ use tokio_util::codec::{BytesCodec, Framed};
 use uuid::Uuid;
 
 const VERSION: &str = "1.4.0";
-const KEEP_ALIVE_MS: u64 = 60_000;
 
 #[derive(Clone, Debug)]
 pub struct AgentOptions {
@@ -215,7 +214,6 @@ async fn register_loop(opts: &AgentOptions, identity: &Identity) -> Result<()> {
                     }
                     last_register_sent = Instant::now();
                 }
-                let _ = KEEP_ALIVE_MS; // UDP has no TCP keepalive; registration is the heartbeat.
             }
         }
     }

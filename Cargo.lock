@@ -923,7 +923,6 @@ dependencies = [
  "anyhow",
  "bytes",
  "futures",
- "log",
  "protobuf",
  "sodiumoxide",
  "tokio",

@@ -2,21 +2,12 @@
 
 use crate::{bail, tcp, ResultType};
 use sodiumoxide::crypto::secretbox::Key;
-use std::net::SocketAddr;
-use tokio::net::TcpStream;
 
 pub enum Stream {
     Tcp(tcp::FramedStream),
 }
 
 impl Stream {
-    #[inline]
-    pub fn set_send_timeout(&mut self, ms: u64) {
-        match self {
-            Stream::Tcp(s) => s.set_send_timeout(ms),
-        }
-    }
-
     #[inline]
     pub fn set_raw(&mut self) {
         match self {
@@ -25,23 +16,9 @@ impl Stream {
     }
 
     #[inline]
-    pub fn set_max_packet_length(&mut self, n: usize) {
-        match self {
-            Stream::Tcp(s) => s.codec_mut().set_max_packet_length(n),
-        }
-    }
-
-    #[inline]
     pub async fn send_bytes(&mut self, bytes: bytes::Bytes) -> ResultType<()> {
         match self {
             Stream::Tcp(s) => s.send_bytes(bytes).await,
-        }
-    }
-
-    #[inline]
-    pub async fn send_raw(&mut self, bytes: Vec<u8>) -> ResultType<()> {
-        match self {
-            Stream::Tcp(s) => s.send_raw(bytes).await,
         }
     }
 
@@ -102,17 +79,5 @@ impl Stream {
         match self {
             Self::Tcp(tcp) => tcp.next().await,
         }
-    }
-
-    #[inline]
-    pub fn local_addr(&self) -> SocketAddr {
-        match self {
-            Self::Tcp(tcp) => tcp.local_addr(),
-        }
-    }
-
-    #[inline]
-    pub fn from(stream: TcpStream, stream_addr: SocketAddr) -> Self {
-        Self::Tcp(tcp::FramedStream::from(stream, stream_addr))
     }
 }

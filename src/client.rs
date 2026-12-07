@@ -49,20 +49,6 @@ pub(crate) struct ConnectOptions {
     pub remote_port: i32,
 }
 
-impl Default for ConnectOptions {
-    fn default() -> Self {
-        Self {
-            peer_id: String::new(),
-            password: String::new(),
-            id_server: String::new(),
-            relay_server: String::new(),
-            key: String::new(),
-            remote_host: "127.0.0.1".to_owned(),
-            remote_port: 22,
-        }
-    }
-}
-
 /// 在 `127.0.0.1:0` 监听；首个本地连接到来后完成对端登录并转发。
 /// 返回供 libssh2 连接的本地地址（如 `127.0.0.1:54321`）。
 pub(crate) async fn open_port_forward(opts: ConnectOptions) -> Result<String> {

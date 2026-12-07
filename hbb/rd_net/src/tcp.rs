@@ -2,7 +2,6 @@
 //! Keep Encrypt/kx wire-compatible with hbbs; do not rewrite from scratch.
 
 use crate::{bytes_codec::BytesCodec, timeout, ResultType};
-use anyhow::Context as AnyhowCtx;
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
 use protobuf::Message;
@@ -13,13 +12,12 @@ use sodiumoxide::crypto::{
 use std::{
     io::{self, Error, ErrorKind},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    ops::{Deref, DerefMut},
     pin::Pin,
     task::{Context, Poll},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::{lookup_host, TcpListener, TcpSocket, ToSocketAddrs},
+    net::{lookup_host, TcpSocket, ToSocketAddrs},
 };
 use tokio_util::codec::Framed;
 
@@ -31,10 +29,6 @@ pub struct DynTcpStream(pub Box<dyn TcpStreamTrait + Send + Sync>);
 /// into one per direction, the way Noise splits its cipher states after the handshake, binds
 /// the handshake transcript into both, and keeps the nonce layout.
 pub const KX_VERSION_LATEST: u32 = 1;
-
-/// Prefix of what the server signs as `KxParams`. The same key signs other messages, and a
-/// protobuf carries no type of its own, so the prefix is what keeps them apart.
-pub const KX_PARAMS_DOMAIN: &[u8] = b"rdkx-params";
 
 /// The version to run against a peer that advertised `advertised`: the highest both sides
 /// support.
@@ -66,38 +60,8 @@ pub struct Encrypt(pub Key, pub u64, pub u64, Option<Key>);
 
 pub struct FramedStream(
     pub Framed<DynTcpStream, BytesCodec>,
-    pub SocketAddr,
     pub Option<Encrypt>,
-    pub u64,
 );
-
-impl Deref for FramedStream {
-    type Target = Framed<DynTcpStream, BytesCodec>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl DerefMut for FramedStream {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
-
-impl Deref for DynTcpStream {
-    type Target = Box<dyn TcpStreamTrait + Send + Sync>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl DerefMut for DynTcpStream {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
-    }
-}
 
 pub(crate) fn new_socket(addr: SocketAddr, reuse: bool) -> Result<TcpSocket, std::io::Error> {
     let socket = match addr {
@@ -133,12 +97,9 @@ impl FramedStream {
             if let Ok(socket) = new_socket(local, true) {
                 if let Ok(Ok(stream)) = timeout(ms_timeout, socket.connect(remote_addr)).await {
                     stream.set_nodelay(true).ok();
-                    let addr = stream.local_addr()?;
                     return Ok(Self(
                         Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
-                        addr,
                         None,
-                        0,
                     ));
                 }
             }
@@ -146,30 +107,13 @@ impl FramedStream {
         anyhow::bail!(format!("Failed to connect to {remote_addr}"));
     }
 
-    pub fn local_addr(&self) -> SocketAddr {
-        self.1
-    }
-
-    pub fn set_send_timeout(&mut self, ms: u64) {
-        self.3 = ms;
-    }
-
-    pub fn from(stream: impl TcpStreamTrait + Send + Sync + 'static, addr: SocketAddr) -> Self {
-        Self(
-            Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
-            addr,
-            None,
-            0,
-        )
-    }
-
     pub fn set_raw(&mut self) {
         self.0.codec_mut().set_raw();
-        self.2 = None;
+        self.1 = None;
     }
 
     pub fn is_secured(&self) -> bool {
-        self.2.is_some()
+        self.1.is_some()
     }
 
     #[inline]
@@ -180,7 +124,7 @@ impl FramedStream {
     #[inline]
     pub async fn send_raw(&mut self, msg: Vec<u8>) -> ResultType<()> {
         let mut msg = msg;
-        if let Some(key) = self.2.as_mut() {
+        if let Some(key) = self.1.as_mut() {
             msg = key.enc(&msg);
         }
         self.send_bytes(bytes::Bytes::from(msg)).await?;
@@ -189,11 +133,7 @@ impl FramedStream {
 
     #[inline]
     pub async fn send_bytes(&mut self, bytes: Bytes) -> ResultType<()> {
-        if self.3 > 0 {
-            timeout(self.3, self.0.send(bytes)).await??;
-        } else {
-            self.0.send(bytes).await?;
-        }
+        self.0.send(bytes).await?;
         Ok(())
     }
 
@@ -201,7 +141,7 @@ impl FramedStream {
     pub async fn next(&mut self) -> Option<Result<BytesMut, Error>> {
         let mut res = self.0.next().await;
         if let Some(Ok(bytes)) = res.as_mut() {
-            if let Some(key) = self.2.as_mut() {
+            if let Some(key) = self.1.as_mut() {
                 if let Err(err) = key.dec(bytes) {
                     return Some(Err(err));
                 }
@@ -220,7 +160,7 @@ impl FramedStream {
     }
 
     pub fn set_key(&mut self, key: Key) {
-        self.2 = Some(Encrypt::new(key));
+        self.1 = Some(Encrypt::new(key));
     }
 
     pub fn set_key_split(
@@ -229,7 +169,7 @@ impl FramedStream {
         is_initiator: bool,
         t: &KxTranscript,
     ) -> ResultType<()> {
-        self.2 = Some(Encrypt::new_split(key, is_initiator, t)?);
+        self.1 = Some(Encrypt::new_split(key, is_initiator, t)?);
         Ok(())
     }
 
@@ -237,22 +177,6 @@ impl FramedStream {
         let mut nonce = Nonce([0u8; secretbox::NONCEBYTES]);
         nonce.0[..std::mem::size_of_val(&seqnum)].copy_from_slice(&seqnum.to_le_bytes());
         nonce
-    }
-}
-
-const DEFAULT_BACKLOG: u32 = 128;
-
-pub async fn new_listener<T: ToSocketAddrs>(addr: T, reuse: bool) -> ResultType<TcpListener> {
-    if !reuse {
-        Ok(TcpListener::bind(addr).await?)
-    } else {
-        let addr = lookup_host(&addr)
-            .await?
-            .next()
-            .context("could not resolve to any address")?;
-        new_socket(addr, true)?
-            .listen(DEFAULT_BACKLOG)
-            .map_err(anyhow::Error::msg)
     }
 }
 

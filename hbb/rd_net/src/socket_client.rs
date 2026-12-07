@@ -4,7 +4,7 @@
 use crate::{tcp, tcp::FramedStream, timeout, udp::FramedSocket, ResultType, Stream};
 use anyhow::Context;
 use std::net::SocketAddr;
-use tokio::net::{ToSocketAddrs, UdpSocket};
+use tokio::net::ToSocketAddrs;
 
 #[inline]
 pub fn is_ipv6_str(id: &str) -> bool {
@@ -46,31 +46,6 @@ pub fn check_port<T: std::string::ToString>(host: T, port: i32) -> String {
     host
 }
 
-#[inline]
-pub fn increase_port<T: std::string::ToString>(host: T, offset: i32) -> String {
-    let host = host.to_string();
-    if is_ipv6_str(&host) {
-        if host.starts_with('[') {
-            let tmp: Vec<&str> = host.split("]:").collect();
-            if tmp.len() == 2 {
-                let port: i32 = tmp[1].parse().unwrap_or(0);
-                if port > 0 {
-                    return format!("{}]:{}", tmp[0], port + offset);
-                }
-            }
-        }
-    } else if host.contains(':') {
-        let tmp: Vec<&str> = host.split(':').collect();
-        if tmp.len() == 2 {
-            let port: i32 = tmp[1].parse().unwrap_or(0);
-            if port > 0 {
-                return format!("{}:{}", tmp[0], port + offset);
-            }
-        }
-    }
-    host
-}
-
 /// TCP-only connect (no WS / WebRTC / SOCKS).
 pub async fn connect_tcp<T: ToSocketAddrs + std::fmt::Display>(
     target: T,
@@ -98,14 +73,6 @@ async fn test_target(target: &str) -> ResultType<SocketAddr> {
     resolve_target(target).await
 }
 
-#[inline]
-pub async fn new_direct_udp_for(target: &str) -> ResultType<(std::sync::Arc<UdpSocket>, SocketAddr)> {
-    let peer_addr = test_target(target).await?;
-    let local_addr = tcp::any_listen_addr(peer_addr.is_ipv4());
-    let socket = UdpSocket::bind(local_addr).await?;
-    Ok((std::sync::Arc::new(socket), peer_addr))
-}
-
 /// Direct UDP only (no SOCKS). Returns peer `SocketAddr` instead of tokio-socks `TargetAddr`.
 #[inline]
 pub async fn new_udp_for(
@@ -129,8 +96,5 @@ mod tests {
         assert_eq!(check_port("1.1.1.1", 32), "1.1.1.1:32");
         assert_eq!(check_port("1.1.1.1:32", 32), "1.1.1.1:32");
         assert_eq!(check_port("test.com:32", 0), "test.com:32");
-        assert_eq!(increase_port("[1:2]:12", 1), "[1:2]:13");
-        assert_eq!(increase_port("1.2.2.4:12", 1), "1.2.2.4:13");
-        assert_eq!(increase_port("test.com:13", 4), "test.com:17");
     }
 }

@@ -1,0 +1,376 @@
+# myssh 代码分析文档
+
+> 本文档分析 `myssh` 项目的整体架构、程序入口、核心模块职责及完整执行流程（包含被控端 Agent、控制端 Controller、中继信令与加密握手、本地 SSH 交互全链路）。
+
+---
+
+## 1. 项目定位与整体架构
+
+`myssh` 是一个无界面（Headless）的 Rust 工具，将 **RustDesk 的 `hbbs/hbbr` 信令与中继体系** 与 **libssh2 交互式 SSH 终端** 结合起来：
+
+- **被控端（Agent / Server 模式）**：替代桌面版 RustDesk，在无界面服务器上运行。它通过 UDP 向 `hbbs` 注册节点 ID 与公钥，收到连接请求后通过 `hbbr` 建立隧道、完成身份与密码验证，并将隧道流量原始转发到本机目标服务（默认 `127.0.0.1:22` 的 `sshd`）。
+- **控制端（Controller / Client 模式）**：支持 `peer`（经 `hbbs/hbbr` 的 `PORT_FORWARD` 中继模式）与 `direct`（直连 SSH 模式）。在 `peer` 模式下，它会在本地开启一个临时 TCP 监听端口，并启动 `libssh2` 连接该本地端口，后台异步打通到 Agent 的中继隧道后做双向原始字节转发。
+
+```text
+控制端 (myssh client)
+  ├── 前台线程 (spawn_blocking): libssh2 连接 127.0.0.1:<随机端口> → PTY/Raw 终端交互
+  └── 后台协程 (tokio::spawn):
+        accept 本地连接 → hbbs (TCP 21116) 信令/强制中继 → hbbr (TCP 21117)
+                                                               │
+                                                               ▼ (加密握手 + 登录验证 → set_raw 原始字节流)
+被控端 (myssh server / agent)
+  ├── 主循环: UDP 21116 注册 hbbs (RegisterPk / RegisterPeer 心跳)
+  └── 收到 PunchHole / RequestRelay → tokio::spawn:
+        hbbs (TCP 21116) 回 RelayResponse → hbbr (TCP 21117)
+        → 身份握手 + 密码校验 → 连接本机 127.0.0.1:22 (sshd) → set_raw 双向字节转发
+```
+
+---
+
+## 2. 目录与模块职责
+
+```text
+myssh/
+├── Cargo.toml                 # Workspace 根配置（成员："." 与 "hbb/rd_net"）
+├── build.rs                   # 编译期入口：编译 hbb/protos/*.proto 生成 Rust 代码
+├── scripts/run.sh             # 命令行快捷启动脚本（先 cargo build 再 exec）
+├── server.example.toml        # Agent 配置模板
+├── client.example.toml        # Controller 配置模板
+├── src/
+│   ├── main.rs                # 二进制主入口：CLI 参数解析与模式分发
+│   ├── config.rs              # client.toml 配置结构体与校验逻辑
+│   ├── agent.rs               # 被控端 Agent：注册保活、中继建连、认证、端口转发
+│   ├── client.rs              # 控制端隧道：本地监听、hbbs/hbbr 中继建连、加密与登录、字节转发
+│   ├── ssh.rs                 # libssh2 TCP 建连、SSH 握手与密码认证、EAGAIN 判定
+│   ├── shell.rs               # 交互式 SSH 终端：PTY 申请、Raw 模式、select/非阻塞 I/O 循环
+│   └── hbb/                   # RustDesk 协议胶水层
+│       ├── mod.rs             # 模块导出
+│       ├── constants.rs       # 端口与超时常量（21116/21117、18s 超时、15s 心跳）
+│       ├── util.rs            # timeout 封装、hostname/username、machine_uid 获取
+│       ├── message_proto.rs   # include 编译期生成的 message.proto Rust 代码
+│       └── rendezvous_proto.rs# include 编译期生成的 rendezvous.proto Rust 代码
+└── hbb/
+    ├── protos/
+    │   ├── message.proto      # 会话层协议（SignedId, PublicKey, Hash, LoginRequest/Response, PortForward）
+    │   └── rendezvous.proto   # 信令层协议（RegisterPk, RegisterPeer, PunchHole, RequestRelay, KeyExchange）
+    └── rd_net/                # 从 RustDesk hbb_common 裁剪的底层网络库
+        └── src/
+            ├── lib.rs         # Crate 入口
+            ├── stream.rs      # TCP Stream 抽象封装
+            ├── tcp.rs         # FramedStream + Encrypt（libsodium secretbox / KX v0 & v1）
+            ├── udp.rs         # FramedSocket（直连 UDP 封装）
+            ├── socket_client.rs # 地址端口补全、TCP/UDP 建连工具
+            └── bytes_codec.rs # RustDesk 变长帧头编解码器（支持切换到 raw 透传模式）
+```
+
+---
+
+## 3. 程序入口一览
+
+项目在不同阶段有 3 个关键入口：
+
+| 阶段 | 入口位置 | 作用 |
+| :--- | :--- | :--- |
+| **编译期入口** | `build.rs` → `main()` | 使用 `protobuf-codegen` 将 `hbb/protos/message.proto` 与 `hbb/protos/rendezvous.proto` 生成为 Rust 代码输出到 `$OUT_DIR/protos/`，由 `src/hbb/*_proto.rs` 通过 `include!` 引入。 |
+| **脚本启动入口** | `scripts/run.sh` | 执行 `cargo build -q`，根据首个参数是否为 `server` 解析对应配置文件绝对路径，然后 `exec target/debug/myssh ...`。 |
+| **二进制主入口** | `src/main.rs` → `#[tokio::main] async fn main()` | 初始化 `env_logger`（默认日志级别 `info`），解析命令行参数，决定进入 **Agent 模式** 还是 **Controller 模式**。 |
+
+### `src/main.rs` 入口分发逻辑
+
+```rust
+// src/main.rs:124-149
+#[tokio::main]
+async fn main() -> Result<()> {
+    env_logger::Builder::from_env(...).init();
+
+    let (config_path, is_server) = parse_args()?;
+
+    if is_server {
+        // 分支 A：被控端 Agent 入口
+        return agent::run_agent(load_server_opts(&config_path)?).await;
+    }
+
+    // 分支 B：控制端 Controller 入口
+    let cfg = Config::load(&config_path)?;
+    let addr = open_addr(&cfg).await?;  // direct 返回 host:port；peer 开启本地转发并返回 127.0.0.1:<随机端口>
+    tokio::task::spawn_blocking(move || shell::interactive_shell(&addr, &user, &pass)).await??;
+    Ok(())
+}
+```
+
+命令行参数解析规则（`parse_args`，`src/main.rs:30-48`）：
+- `myssh`（无参数） → `(client.toml, is_server = false)`
+- `myssh <custom.toml>` → `(<custom.toml>, is_server = false)`
+- `myssh server` → `(server.toml, is_server = true)`
+- `myssh server <custom.toml>` → `(<custom.toml>, is_server = true)`
+- `myssh help | -h | --help` → 打印用法并正常退出。
+
+---
+
+## 4. 执行流程详解
+
+### 4.1 路径 A：被控端 Agent（`myssh server`）执行流程
+
+入口：`src/main.rs::main()` → `load_server_opts()` → `src/agent.rs::run_agent()`
+
+```mermaid
+flowchart TD
+    A[main -> parse_args: is_server=true] --> B[load_server_opts 解析 server.toml]
+    B --> C[agent::run_agent]
+    C --> D[初始化 sodiumoxide & 创建 state_dir]
+    D --> E[load_or_create_identity 加载/生成 id, Ed25519密钥, machine_uid]
+    E --> F[外层重连循环 -> register_loop]
+    F --> G[UDP 绑定并指向 hbbs:21116]
+    G --> H[发送 RegisterPk 注册 id + uuid + pk]
+    H --> I{tokio::select! 事件循环}
+    I -->|1s 定时器| J{是否超时 3s 或 超过 15s 保活?}
+    J -->|未确认/超时| H
+    J -->|已确认且到期| K[发送 RegisterPeer 心跳]
+    I -->|RegisterPkResponse| L[处理 OK / UUID_MISMATCH / NOT_DEPLOYED 等]
+    I -->|RegisterPeerResponse| M[若 request_pk=true 则重新 RegisterPk]
+    I -->|PunchHole| N[tokio::spawn -> handle_punch_hole]
+    I -->|RequestRelay| O[tokio::spawn -> handle_request_relay]
+    N --> P[create_relay_and_serve initiate=true]
+    O --> Q[create_relay_and_serve initiate=false]
+    P & Q --> R[明文 TCP 连 hbbs:21116 发 RelayResponse 并关闭]
+    R --> S[TCP 连 hbbr:21117 发 RequestRelay 加入中继]
+    S --> T[identity_handshake: 发 SignedId, 收 PublicKey, 协商会话密钥]
+    T --> U[serve_port_forward: 发 Hash 挑战, 循环校验 LoginRequest]
+    U --> V[校验密码 & 强制 PortForward 类型]
+    V --> W[TCP 连本机 forward_host:forward_port 默认 127.0.0.1:22]
+    W --> X[回复 PeerInfo port_forward_mux=false]
+    X --> Y[stream.set_raw 关闭帧头与外层加密]
+    Y --> Z[run_forward 双向转发 SSH 原始字节]
+```
+
+#### 分步拆解
+
+1. **配置加载 (`src/main.rs:51-102`)**
+   - 读取 `server.toml`，校验必填项 `id_server` 和 `password`。
+   - `forward_host` 默认 `"127.0.0.1"`，`forward_port` 默认 `22`。
+   - `state_dir` 若未指定，默认为配置文件同目录下的 `.myssh_agent/`。
+
+2. **身份加载或创建 (`src/agent.rs:652-718`)**
+   - 读取 `<state_dir>/identity.json`；若不存在，生成 Ed25519 签名密钥对（`sign::gen_keypair`）与随机 9 位数字 ID（`generate_id`）。
+   - `uuid` 始终通过 `hbb::util::get_uuid()` 读取本机 `machine_uid`（与官方 RustDesk 行为一致）。若旧文件中的 `uuid` 与当前机器不一致，或配置文件显式指定了新 `id`，会自动覆写保存，防止 `hbbs` 返回 `UUID_MISMATCH`。
+
+3. **UDP 注册与保活循环 (`src/agent.rs:112-222`)**
+   - 外层 `run_agent` 在 `register_loop` 报错或结束时等待 3 秒自动重连。
+   - **为何使用 UDP 21116**：开源 `hbbs` 仅接受 UDP 21116 的 `RegisterPk`（TCP 会回复 `NOT_SUPPORT`）。
+   - 启动即发送 `RegisterPk(id, uuid, pk)`。
+   - 内部通过 `tokio::select!` 同时监听：
+     - **UDP 收包**：
+       - `RegisterPkResponse`：`OK` 置 `key_confirmed = true`；`UUID_MISMATCH` 直接 `bail!` 报错；`NOT_DEPLOYED` 复位 `key_confirmed = false` 触发重试。
+       - `RegisterPeerResponse`：若 `r.request_pk == true`，重新发 `RegisterPk`。
+       - `PunchHole` / `RequestRelay`：使用 `tokio::spawn` 派生独立异步任务，不阻塞心跳循环。
+     - **1 秒定时器**：
+       - 若发送注册超过 3 秒未收到新响应（`timeout`），或距离上次响应超过 `REG_INTERVAL`（15 秒），则重发 `RegisterPk`（未确认/超时）或发送 `RegisterPeer`（已确认保活）。
+
+4. **中继建连 (`create_relay_and_serve`, `src/agent.rs:310-365`)**
+   - 收到 `PunchHole` 时，Agent 主动生成一个 `Uuid::new_v4()` 作为中继会话标识（`initiate = true`）；收到 `RequestRelay` 时沿用控制端提供的 `rr.uuid`（`initiate = false`）。
+   - **步骤 1（通知 hbbs）**：明文 TCP 连接 `hbbs:21116` 发送 `RelayResponse`（含对端 `socket_addr`；当 `initiate = true` 时同时带上 `uuid`、`relay_server`、`id`），发送完毕后立刻 `drop(rz)` 释放连接。
+     - *关键细节*：此处**刻意不做 `secure_rendezvous`**，因为开源 `hbbs` 不会在该临时通知连接上进行 `KeyExchange`。
+   - **步骤 2（接入 hbbr）**：TCP 连接 `hbbr:21117` 并发送 `RequestRelay(licence_key, uuid)`，等待 `hbbr` 将控制端与被控端两个 TCP 流桥接。
+
+5. **身份握手与密钥协商 (`identity_handshake`, `src/agent.rs:368-429`)**
+   - 生成本次会话的临时 Curve25519 密钥对 `(our_pk_b, our_sk_b)`。
+   - 构造 `IdPk { id, pk: our_pk_b, kx_version: 1 }`，用 Agent 长期 Ed25519 私钥签名，包装成 `SignedId` 发给控制端。
+   - 接收控制端发来的 `PublicKey { asymmetric_value, symmetric_value, kx_version }`：
+     - 使用 `tcp::Encrypt::decode`（Curve25519 `box_::open`）解开对称密钥 `secretbox::Key`。
+     - 调用 `stream.set_negotiated_key(key, false, &KxTranscript { ... })` 启用加密（Agent 作为 responder，`is_initiator = false`）。
+
+6. **登录校验与原始字节转发 (`serve_port_forward`, `src/agent.rs:432-599`)**
+   - 生成 8 位随机 `salt` 和 6 位随机 `challenge`，发送 `Message::Hash` 给控制端。
+   - 进入 5 分钟超时循环等待 `LoginRequest`（兼容官方客户端弹窗重试密码），期间顺带原样回显 `TestDelay`。
+   - 密码验证 (`verify_password`)：比对 `SHA256(SHA256(password || salt) || challenge)`。若为空或错误，返回 `LoginResponse::Error("Empty Password" / "Wrong Password")` 并保持连接等待重试。
+   - 类型校验：仅允许 `login_request::Union::PortForward(pf)`；若控制端未指明 `pf.host`/`pf.port`，回落到 `server.toml` 的 `forward_host`/`forward_port`。
+   - 连接本机目标服务（默认 `127.0.0.1:22`，超时 3 秒），成功连接后回复 `LoginResponse::PeerInfo`（明确设置 `features.port_forward_mux = false`，让官方客户端也回退到非多路复用的原始字节通道）。
+   - 调用 `stream.set_raw()`（关闭 RustDesk 变长帧头和外层 `Encrypt` 加密），然后调用 `run_forward` 在本机 `sshd` 与 `hbbr` 流之间全双工透传字节。
+
+---
+
+### 4.2 路径 B：控制端 Controller（`myssh [client.toml]`）执行流程
+
+入口：`src/main.rs::main()` → `Config::load()` → `open_addr()` → `shell::interactive_shell()`
+
+```mermaid
+flowchart TD
+    A[main -> parse_args: is_server=false] --> B[Config::load 读取并校验 client.toml]
+    B --> C{open_addr: cfg.mode?}
+    C -->|direct| D[直接返回 host:port]
+    C -->|peer| E[client::open_port_forward]
+    E --> F[绑定本地 TcpListener 127.0.0.1:0]
+    F --> G[tokio::spawn 后台监听首个连接]
+    F --> H[立即返回 127.0.0.1:随机端口]
+    D & H --> I[spawn_blocking -> shell::interactive_shell]
+    I --> J[ssh::connect_session TCP 连 addr]
+
+    J -.触发本地 accept.-> K[后台任务 accept 本地连接]
+    K --> L[connect_and_login -> connect_peer_stream]
+    L --> M[TCP 连 hbbs:21116 + 可选 secure_rendezvous]
+    M --> N[发 PunchHoleRequest conn_type=PORT_FORWARD, force_relay=true]
+    N --> O{收到 hbbs 回复?}
+    O -->|RelayResponse| P[create_relay 连 hbbr:21117]
+    O -->|PunchHoleResponse| Q[request_relay 最多3次向 hbbs 要中继 -> create_relay]
+    P & Q --> R[secure_peer: 验签 SignedId, 发 PublicKey, 开启会话加密]
+    R --> S[select 循环: 收 Hash 发 LoginRequest, 同时缓存本地 SSH 早到字节]
+    S --> T[收到 LoginResponse::PeerInfo]
+    T --> U[stream.set_raw & 冲刷缓存字节]
+    U --> V[run_forward 本地 TCP ↔ hbbr Stream 双向泵]
+
+    J --> W[libssh2 handshake & userauth_password]
+    W --> X[shell::run_shell: 申请 xterm-256color PTY & 开启 shell]
+    X --> Y[RawMode::enter 切终端为 raw 模式]
+    Y --> Z[循环: 非阻塞读 channel→stdout, select 轮询 stdin→channel]
+    Z -->|EOF 或退出| AA[恢复阻塞模式, close channel, Drop 恢复终端]
+```
+
+#### 分步拆解
+
+1. **配置加载与地址准备 (`src/config.rs`, `src/main.rs:105-121`)**
+   - `Config::load` 解析 `client.toml` 并校验：
+     - `mode = "peer"` 需要 `peer_id`、`id_server`、`ssh_user`（`relay_server` 为空时默认回落为 `id_server`）。
+     - `mode = "direct"` 需要 `host`、`ssh_user`。
+   - `open_addr`：
+     - 若为 `direct`，直接返回 `"<host>:<port>"`。
+     - 若为 `peer`，调用 `client::open_port_forward` 绑定 `127.0.0.1:0`，在后台 `tokio::spawn` 等待**首个**本地 TCP 连接，并立即返回 `"127.0.0.1:<随机端口>"`。
+
+2. **后台隧道建立 (`connect_peer_stream`, `src/client.rs:161-261`)**
+   - 当 `libssh2` 连接到本地临时端口后，后台任务 `accept` 并执行 `connect_and_login` → `connect_peer_stream`：
+   - **步骤 1（连 hbbs）**：TCP 连接 `hbbs:21116`。若配置了 `key`（`hbbs` 的 Ed25519 公钥 base64），尽力执行 `secure_rendezvous` 与 `hbbs` 协商加密信道。
+   - **步骤 2（发起打洞/中继请求）**：发送 `PunchHoleRequest { id: peer_id, nat_type: SYMMETRIC, conn_type: PORT_FORWARD, force_relay: true, licence_key }`。
+   - **步骤 3（处理 hbbs 响应，12 秒超时）**：
+     - **分支 1（直接收到 `RelayResponse`）**：Agent 已收到 `PunchHole` 并生成了 `uuid` 通知 `hbbs`，控制端直接调用 `create_relay` 连 `hbbr:21117` 发送 `RequestRelay(uuid, PORT_FORWARD)`。
+     - **分支 2（先收到 `PunchHoleResponse`）**：校验错误码（`ID_NOT_EXIST`、`OFFLINE`、`LICENSE_MISMATCH`、`LICENSE_OVERUSE`），提取 `signed_id_pk` 和 `relay_server`；随后调用 `request_relay`（最多重试 3 次）向 `hbbs` 申请中继 `uuid`，得到 `RelayResponse` 后再调用 `create_relay` 连 `hbbr:21117`。
+   - **步骤 4（端到端身份验证与密钥协商 `secure_peer`, `src/client.rs:445-512`）**：
+     - 用配置里的 `key`（`hbbs` 公钥）验签 `signed_id_pk`，验证其 `id == peer_id` 并取出 Agent 的长期 Ed25519 公钥 `sign_pk`（防中间人伪造 Agent）。
+     - 读取 Agent 发来的 `SignedId`，用 `sign_pk` 验签，取出 Agent 的临时 Curve25519 公钥 `their_pk_b` 与 `kx_version`。
+     - 调用 `create_symmetric_key_msg(their_pk_b)`：生成临时 Curve25519 密钥对和随机 `secretbox::Key`，用 `box_::seal` 密封对称密钥，发送 `Message::PublicKey`。
+     - 调用 `conn.set_negotiated_key(box_key, true, &KxTranscript { ... })`（Controller 作为 initiator，`is_initiator = true`）。
+     - 若缺少 `key` 或验签失败，则回落发送空 `Message` / 空 `PublicKey` 进入非加密模式。
+
+3. **PortForward 登录与早到字节缓存 (`connect_and_login`, `src/client.rs:100-158`)**
+   - 在 `tokio::select!` 中同时处理中继流与本地 SSH 流：
+     - 收到 Agent 的 `Message::Hash(salt, challenge)` 后，计算 `SHA256(SHA256(password || salt) || challenge)` 并发送 `LoginRequest(PortForward { host: remote_host, port: remote_port, multiplex: false })`。
+     - **关键细节**：由于 `libssh2` 连上本地监听端口后会立刻发起 SSH 协议握手（发出客户端版本串），此时对端 RustDesk 登录尚未结束。因此循环会先将本地 TCP 读到的字节暂存在 `buffer` 中。
+     - 收到 `LoginResponse::PeerInfo` 后跳出登录循环，调用 `stream.set_raw()`，将 `buffer` 中的早到字节通过 `stream.send_bytes` 冲刷出去，随后进入 `run_forward` 进行全双工字节泵转发。
+
+4. **前台 SSH 交互终端 (`src/ssh.rs`, `src/shell.rs`)**
+   - `main.rs` 通过 `tokio::task::spawn_blocking` 将阻塞式 `libssh2` 调用放到独立线程池运行，避免阻塞 Tokio 异步网络转发协程。
+   - `ssh::connect_session` (`src/ssh.rs:10-23`)：
+     - `TcpStream::connect(addr)`，开启 `TCP_NODELAY`，不设置短 `SO_RCVTIMEO`（避免 macOS 上触发 `EAGAIN / os error 35`）。
+     - 执行 `sess.handshake()` 与 `sess.userauth_password(username, password)`。
+   - `shell::run_shell` (`src/shell.rs:18-85`)：
+     - 通过 `ioctl(STDOUT_FILENO, TIOCGWINSZ)` 获取终端行列（失败回落 `80×24`）。
+     - 创建 channel，申请 `xterm-256color` PTY，启动 remote shell，并将 session 切为非阻塞模式 `sess.set_blocking(false)`。
+     - `RawMode::enter()` 使用 `tcgetattr` + `cfmakeraw` + `tcsetattr` 将本地 TTY 切为 raw 模式，并利用 RAII `Drop` 保证任何路径退出时自动恢复原终端属性与 `fcntl` flags。
+     - 读写循环：
+       1. 非阻塞 `channel.read(&mut out_buf)` → 写入并 flush `stdout`；遇到 `WouldBlock / EAGAIN`（兼容 Linux 11 与 macOS 35）忽略。
+       2. `stdin_ready(5)`（基于 `libc::select`，5ms 超时）检测本地输入可读 → 读取 `stdin` 并循环写满到 `channel`（遇 `EAGAIN` 短暂 `sleep(2ms)` 重试）。
+       3. 当本地 stdin EOF（发 `send_eof`）或远程 `channel.eof()` 时退出循环，切回阻塞模式并关闭 channel。
+
+---
+
+## 5. 端到端完整交互时序图
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant SSH as Controller 前台<br/>(libssh2 / shell.rs)
+    participant Cli as Controller 后台<br/>(client.rs)
+    participant Hbbs as hbbs<br/>(21116)
+    participant Hbbr as hbbr<br/>(21117)
+    participant Agt as Agent<br/>(agent.rs)
+    participant Sshd as 远程本机 sshd<br/>(127.0.0.1:22)
+
+    Note over Agt,Hbbs: 阶段 1：Agent 注册与心跳（UDP 21116）
+    Agt->>Hbbs: UDP RegisterPk (id, machine_uid, Ed25519 pk)
+    Hbbs-->>Agt: UDP RegisterPkResponse (OK)
+    loop 每 15 秒
+        Agt->>Hbbs: UDP RegisterPeer (id)
+        Hbbs-->>Agt: UDP RegisterPeerResponse
+    end
+
+    Note over SSH,Cli: 阶段 2：Controller 启动
+    Cli->>Cli: TcpListener::bind("127.0.0.1:0")
+    SSH->>Cli: TCP Connect 127.0.0.1:<随机端口>
+    SSH->>Cli: 发送 SSH Client Banner (被 Cli 暂存进 buffer)
+
+    Note over Cli,Agt: 阶段 3：信令与中继配对（force_relay）
+    Cli->>Hbbs: TCP Connect + [可选] KeyExchange
+    Cli->>Hbbs: PunchHoleRequest (peer_id, PORT_FORWARD, force_relay=true)
+    Hbbs->>Agt: UDP PunchHole (或 RequestRelay)
+    Agt->>Hbbs: 明文 TCP RelayResponse (uuid, relay_server, socket_addr)
+    Hbbs-->>Cli: TCP RelayResponse (uuid, relay_server, signed_id_pk)
+    Agt->>Hbbr: TCP RequestRelay (uuid, licence_key)
+    Cli->>Hbbr: TCP RequestRelay (uuid, peer_id, PORT_FORWARD, licence_key)
+    Note over Cli,Agt: hbbr 按 uuid 桥接两端 TCP 流
+
+    Note over Cli,Agt: 阶段 4：端到端加密握手与 PortForward 认证
+    Agt->>Cli: SignedId (Ed25519 签名 {id, 临时 box_pk, kx_version=1})
+    Cli->>Cli: 用 hbbs key 验签 signed_id_pk → 再验签 SignedId
+    Cli->>Agt: PublicKey (临时 box_pk, box_seal(secretbox_key), picked_kx)
+    Note over Cli,Agt: 双方调用 set_negotiated_key 开启 secretbox 加密
+    Agt->>Cli: [加密] Hash (salt, challenge)
+    Cli->>Agt: [加密] LoginRequest (password_digest, PortForward host:port, mux=false)
+    Agt->>Sshd: TCP Connect 127.0.0.1:22
+    Agt->>Cli: [加密] LoginResponse (PeerInfo, port_forward_mux=false)
+
+    Note over SSH,Sshd: 阶段 5：切换原始字节透传与 SSH 交互
+    Cli->>Cli: stream.set_raw() + 冲刷 buffer 中的 SSH Banner
+    Agt->>Agt: stream.set_raw()
+    SSH<-->Sshd: 经 Cli ↔ hbbr ↔ Agt 透传原始 SSH 加密流 (PTY + Raw 终端)
+```
+
+---
+
+## 6. 底层网络与加密机制剖析（`hbb/rd_net`）
+
+### 6.1 变长帧头编解码（`hbb/rd_net/src/bytes_codec.rs`）
+
+在未调用 `set_raw()` 之前，RustDesk TCP 流使用 1~4 字节的变长小端帧头，首字节低 2 位标识帧头字节数 `head_len = (src[0] & 0x3) + 1`，其余高位右移 2 位为负载长度（最大支持 `0x3FFF_FFFF` ≈ 1GB）：
+
+| 负载长度范围 | 帧头字节数 | 标志位（低 2 bit） |
+| :--- | :--- | :--- |
+| `<= 0x3F` (63 B) | 1 字节 | `0b00` |
+| `<= 0x3FFF` (16 KB) | 2 字节 | `0b01` |
+| `<= 0x3FFFFF` (4 MB) | 3 字节 | `0b10` |
+| `<= 0x3FFF_FFFF` (1 GB) | 4 字节 | `0b11` |
+
+- 安全防护：解码帧头时预分配上限被钳制在 `MAX_PREALLOCATED_PAYLOAD_LEN`（256 KB），防止恶意超大帧头导致 OOM。
+- **进入 `raw` 模式后**：`BytesCodec::set_raw()` 将 `self.raw = true`，编解码器不再读写长度前缀，直接把收发字节原样透传。
+
+### 6.2 会话加密与 KX v0 / v1（`hbb/rd_net/src/tcp.rs`）
+
+`FramedStream` 持有一个 `Option<Encrypt>`，在收发帧时使用 `libsodium` 的 `crypto_secretbox`（XSalsa20-Poly1305），Nonce 由递增的 64 位序列号（小端序写入前 8 字节，其余补 0）构成：
+
+- **KX Version 0**：双向共用同一个 `secretbox::Key`，各自维护发送序号 `self.1` 和接收序号 `self.2`。
+- **KX Version 1（当前默认 `KX_VERSION_LATEST = 1`）**：
+  - 使用 BLAKE2b（`generichash`）以主密钥 `key` 作为 keyed hash，混合上下文 `"rdkx-spl"`、方向字节（`1`=initiator / `2`=responder）、`advertised`、`picked`、`initiator_pk`、`responder_pk` 派生出**两个独立方向子密钥**。
+  - 发起方（Controller）用 `initiator` 密钥发送、`responder` 密钥接收；响应方（Agent）相反，实现与 Noise 协议类似的双向密钥隔离与握手抄本绑定。
+
+### 6.3 为什么 `set_raw()` 会清除 `Encrypt`？
+
+观察 `hbb/rd_net/src/tcp.rs:166-169`：
+```rust
+pub fn set_raw(&mut self) {
+    self.0.codec_mut().set_raw();
+    self.2 = None;
+}
+```
+在 RustDesk 的 `PORT_FORWARD` 原始管道模式下：
+1. RustDesk 帧边界（`BytesCodec` 长度前缀）被关闭，变为无边界 TCP 字节流；而 `secretbox` 是按帧认证加密（AEAD）的，没有帧边界就无法逐帧解密。
+2. 因此 `set_raw()` 会同时关闭帧头与 RustDesk 自身的 `Encrypt` 加密——外层会话加密仅用于保护 `Hash` / `LoginRequest` / `LoginResponse` 等认证阶段；认证通过后的实际业务数据（SSH 流量）由上层 SSH 协议自身提供端到端加密保护。
+
+---
+
+## 7. 关键设计要点与排查线索
+
+| 主题 | 实现细节 | 涉及文件 |
+| :--- | :--- | :--- |
+| **为何 `spawn_blocking` 跑 SSH** | `ssh2`（libssh2）和 `libc::select`/终端操作都是同步阻塞/系统调用，放在 `spawn_blocking` 线程池中可防止阻塞 Tokio 异步运行时里的本地端口转发协程。 | `src/main.rs:144` |
+| **本地隧道只接受首个连接** | `client::open_port_forward` 里 `listener.accept().await` 只执行一次（非循环），专服务于本次单次交互式 SSH 会话，连接断开后任务自然结束。 | `src/client.rs:75-93` |
+| **单线程兼容官方 RustDesk 客户端** | Agent 回复 `Empty Password`/`Wrong Password` 时不断开流并刷新 5 分钟超时；回复 `PeerInfo` 时显式声明 `port_forward_mux = false`，避免官方客户端走多路复用子协议。 | `src/agent.rs:495-583` |
+| **UUID 与机器绑定** | Agent 注册 `RegisterPk` 使用 `machine_uid::get()`，保证与同主机上曾运行过的 RustDesk 保持 `id ↔ uuid` 一致；若更换机器复用同一 `id`，`hbbs` 会返回 `UUID_MISMATCH`。 | `src/hbb/util.rs:24-33`, `src/agent.rs:668-699` |
+| **跨平台 EAGAIN 处理** | 非阻塞 `libssh2` 读写与 `select` 同时识别 `WouldBlock`、`TimedOut`、`Interrupted` 及原始 errno `11`（Linux）和 `35`（macOS）。 | `src/ssh.rs:26-31` |
+| **终端状态安全恢复** | `RawMode` 通过 `Drop` 恢复 `termios` 与 `fcntl` flags；非 TTY（如管道输入）下自动降级为 no-op。 | `src/shell.rs:87-138` |

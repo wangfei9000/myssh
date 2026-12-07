@@ -9,7 +9,6 @@ edition = "2021"
 anyhow = "1"
 bytes = "1"
 futures = "0.3"
-log = "0.4"
 protobuf = { version = "3.7", features = ["with-bytes"] }
 sodiumoxide = "0.2"
 tokio = { version = "1", features = ["net", "time", "io-util"] }

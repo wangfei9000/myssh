@@ -28,35 +28,11 @@ impl FramedSocket {
     }
 
     #[inline]
-    pub async fn send_raw(&mut self, msg: &[u8], addr: SocketAddr) -> ResultType<()> {
-        self.0.get_ref().send_to(msg, addr).await?;
-        Ok(())
-    }
-
-    #[inline]
     pub async fn next(&mut self) -> Option<ResultType<(BytesMut, SocketAddr)>> {
         match self.0.next().await {
             Some(Ok((data, addr))) => Some(Ok((data, addr))),
             Some(Err(e)) => Some(Err(anyhow!(e))),
             None => None,
         }
-    }
-
-    #[inline]
-    pub async fn next_timeout(
-        &mut self,
-        ms: u64,
-    ) -> Option<ResultType<(BytesMut, SocketAddr)>> {
-        if let Ok(res) =
-            tokio::time::timeout(std::time::Duration::from_millis(ms), self.next()).await
-        {
-            res
-        } else {
-            None
-        }
-    }
-
-    pub fn local_addr(&self) -> Option<SocketAddr> {
-        self.0.get_ref().local_addr().ok()
     }
 }

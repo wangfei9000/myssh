@@ -11,7 +11,6 @@ pub const MAX_FRAME_LENGTH: usize = 0x3FFF_FFFF;
 pub struct BytesCodec {
     state: DecodeState,
     raw: bool,
-    max_packet_length: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -20,27 +19,16 @@ enum DecodeState {
     Data(usize),
 }
 
-impl Default for BytesCodec {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl BytesCodec {
     pub fn new() -> Self {
         Self {
             state: DecodeState::Head,
             raw: false,
-            max_packet_length: usize::MAX,
         }
     }
 
     pub fn set_raw(&mut self) {
         self.raw = true;
-    }
-
-    pub fn set_max_packet_length(&mut self, n: usize) {
-        self.max_packet_length = n;
     }
 
     fn decode_head(&mut self, src: &mut BytesMut) -> io::Result<Option<usize>> {
@@ -62,9 +50,6 @@ impl BytesCodec {
             n |= (src[3] as usize) << 24;
         }
         n >>= 2;
-        if n > self.max_packet_length {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Too big packet"));
-        }
         src.advance(head_len);
         // Do not reserve the full header-declared length: a peer can advertise a huge
         // frame and force excessive allocation before sending the payload.
@@ -299,22 +284,5 @@ mod tests {
 
         assert!(matches!(codec.decode(&mut buf), Ok(None)));
         assert!(buf.capacity() <= MAX_REASONABLE_CAPACITY);
-    }
-
-    #[test]
-    fn max_packet_length_refuses_on_the_header() {
-        const CAP: usize = 128 * 1024;
-        let decode_header_for = |n: usize| {
-            let mut codec = BytesCodec::new();
-            codec.set_max_packet_length(CAP);
-            let mut buf = BytesMut::new();
-            buf.put_u32_le((n << 2) as u32 | 0x3);
-            codec.decode(&mut buf)
-        };
-
-        // At the cap the header is accepted and the payload awaited.
-        assert!(matches!(decode_header_for(CAP), Ok(None)));
-        // One byte over, and the frame dies on its header - before any of it has been buffered.
-        assert!(decode_header_for(CAP + 1).is_err());
     }
 }
