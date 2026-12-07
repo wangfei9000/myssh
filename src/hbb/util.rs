@@ -2,15 +2,18 @@
 
 use std::time::Duration;
 
+/// 毫秒级超时包装（对齐 hbb_common::timeout）。
 #[inline]
 pub fn timeout<T: std::future::Future>(ms: u64, future: T) -> tokio::time::Timeout<T> {
     tokio::time::timeout(Duration::from_millis(ms), future)
 }
 
+/// 本机主机名；失败时回落 `myssh`。
 pub fn hostname() -> String {
     whoami::fallible::hostname().unwrap_or_else(|_| "myssh".to_owned())
 }
 
+/// 当前系统用户名（填入 PeerInfo 等）。
 pub fn username() -> String {
     whoami::username()
 }

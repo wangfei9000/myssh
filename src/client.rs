@@ -63,8 +63,8 @@ impl Default for ConnectOptions {
     }
 }
 
-/// Same shape as `port_forward::listen` without UI: bind `127.0.0.1:0`, on first accept run
-/// `connect_and_login` then `run_forward`. Returns the local address for ssh2.
+/// 在 `127.0.0.1:0` 监听；首个本地连接到来后完成对端登录并转发。
+/// 返回供 libssh2 连接的本地地址（如 `127.0.0.1:54321`）。
 pub(crate) async fn open_port_forward(opts: ConnectOptions) -> Result<String> {
     let _ = sodiumoxide::init();
 
@@ -95,7 +95,8 @@ pub(crate) async fn open_port_forward(opts: ConnectOptions) -> Result<String> {
     Ok(format!("127.0.0.1:{}", addr.port()))
 }
 
-/// Headless counterpart of `port_forward::connect_and_login` (password-only, no UI channel).
+/// 建中继会话 → 等 Hash → 发 LoginRequest(PortForward) → PeerInfo 后 set_raw。
+/// 登录期间缓存本地 SSH 早到字节，登录成功再冲刷。
 async fn connect_and_login(
     opts: &ConnectOptions,
     forward: &mut Framed<TcpStream, BytesCodec>,
@@ -156,6 +157,7 @@ async fn connect_and_login(
     Ok(Some(stream))
 }
 
+/// 连 hbbs（可选密钥交换）→ PunchHoleRequest(force_relay) → 拿到中继后 secure_peer。
 async fn connect_peer_stream(opts: &ConnectOptions) -> Result<Stream> {
     let rendezvous = check_port(&opts.id_server, RENDEZVOUS_PORT);
     let mut socket = connect_tcp(&*rendezvous, CONNECT_TIMEOUT)
@@ -258,6 +260,7 @@ async fn connect_peer_stream(opts: &ConnectOptions) -> Result<Stream> {
     Ok(conn)
 }
 
+/// 向 hbbs 请求中继（最多 3 次），成功后 `create_relay` 上 hbbr。
 async fn request_relay(
     peer: &str,
     relay_server: &str,
@@ -300,7 +303,7 @@ async fn request_relay(
     Err(last_err)
 }
 
-/// Match `Client::create_relay`: conn_type is set only when connecting to hbbr.
+/// 连接 hbbr 并发送带 `PORT_FORWARD` 的 RequestRelay。
 async fn create_relay(peer: &str, uuid: String, relay_server: &str, key: &str) -> Result<Stream> {
     let relay = check_port(relay_server, RELAY_PORT);
     let mut conn = connect_tcp(&*relay, CONNECT_TIMEOUT)
@@ -318,6 +321,7 @@ async fn create_relay(peer: &str, uuid: String, relay_server: &str, key: &str) -
     Ok(conn)
 }
 
+/// 按 Hash 的 salt/challenge 计算密码摘要，发送 PortForward 登录。
 async fn send_login(stream: &mut Stream, opts: &ConnectOptions, hash: &Hash) -> Result<()> {
     let mut hasher = Sha256::new();
     hasher.update(opts.password.as_bytes());
@@ -352,6 +356,7 @@ async fn send_login(stream: &mut Stream, opts: &ConnectOptions, hash: &Hash) -> 
     Ok(())
 }
 
+/// 本地 Framed TCP ↔ 对端 Stream 原始字节泵。
 async fn run_forward(mut forward: Framed<TcpStream, BytesCodec>, mut stream: Stream) -> Result<()> {
     loop {
         tokio::select! {
@@ -372,6 +377,7 @@ async fn run_forward(mut forward: Framed<TcpStream, BytesCodec>, mut stream: Str
     Ok(())
 }
 
+/// 读下一帧 RendezvousMessage；跳过途中的 KeyExchange。
 async fn next_rendezvous(conn: &mut Stream, ms: u64) -> Option<RendezvousMessage> {
     for _ in 0..2 {
         if let Some(Ok(bytes)) = conn.next_timeout(ms).await {
@@ -390,6 +396,7 @@ async fn next_rendezvous(conn: &mut Stream, ms: u64) -> Option<RendezvousMessage
     None
 }
 
+/// 与 hbbs 做可选密钥交换（licence key 为 ed25519 公钥 base64）。
 async fn secure_rendezvous(conn: &mut Stream, key: &str) -> Result<()> {
     let Some(rs_pk) = get_rs_pk(key) else {
         bail!("invalid rendezvous public key");
@@ -434,6 +441,7 @@ async fn secure_rendezvous(conn: &mut Stream, key: &str) -> Result<()> {
     Ok(())
 }
 
+/// 校验对端 SignedId，完成会话 kx；无法安全则回落非加密。
 async fn secure_peer(
     peer_id: &str,
     signed_id_pk: Vec<u8>,
@@ -503,6 +511,7 @@ async fn secure_peer(
     Ok(())
 }
 
+/// 将 32 字节切片转为定长公钥数组。
 fn get_pk(pk: &[u8]) -> Option<[u8; 32]> {
     if pk.len() == 32 {
         let mut tmp = [0u8; 32];
@@ -513,6 +522,7 @@ fn get_pk(pk: &[u8]) -> Option<[u8; 32]> {
     }
 }
 
+/// 解码配置里的 rendezvous/licence 公钥（base64）。
 fn get_rs_pk(str_base64: &str) -> Option<sign::PublicKey> {
     if str_base64.is_empty() {
         return None;
@@ -521,11 +531,13 @@ fn get_rs_pk(str_base64: &str) -> Option<sign::PublicKey> {
     get_pk(&pk).map(sign::PublicKey)
 }
 
+/// 验签 IdPk，返回 (id, box 公钥)。
 fn decode_id_pk(signed: &[u8], key: &sign::PublicKey) -> Result<(String, [u8; 32])> {
     let (id, pk, _, _) = decode_id_pk_dtls(signed, key)?;
     Ok((id, pk))
 }
 
+/// 验签 IdPk，额外带回 dtls_fingerprint 与 kx_version。
 fn decode_id_pk_dtls(
     signed: &[u8],
     key: &sign::PublicKey,
@@ -537,6 +549,7 @@ fn decode_id_pk_dtls(
     Ok((res.id, pk, res.dtls_fingerprint, res.kx_version))
 }
 
+/// 生成临时 box 密钥对，密封 secretbox 会话密钥（与官方客户端相同布局）。
 fn create_symmetric_key_msg(their_pk_b: [u8; 32]) -> (Bytes, Bytes, secretbox::Key) {
     let their_pk_b = box_::PublicKey(their_pk_b);
     let (our_pk_b, out_sk_b) = box_::gen_keypair();
@@ -546,6 +559,7 @@ fn create_symmetric_key_msg(their_pk_b: [u8; 32]) -> (Bytes, Bytes, secretbox::K
     (Vec::from(our_pk_b.0).into(), sealed_key.into(), key)
 }
 
+/// LoginRequest.session_id：由 UUID 哈希得到的 u64。
 fn rand_session_id() -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};

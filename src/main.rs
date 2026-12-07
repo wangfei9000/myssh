@@ -14,6 +14,7 @@ use anyhow::{bail, Context, Result};
 use client::ConnectOptions;
 use config::Config;
 
+/// 打印命令行用法。
 fn print_usage() {
     eprintln!(
         "\
@@ -25,6 +26,7 @@ Usage:
     );
 }
 
+/// 解析参数 → `(配置路径, 是否 server)`。无参时默认 `client.toml`。
 fn parse_args() -> Result<(PathBuf, bool)> {
     let mut args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -45,6 +47,7 @@ fn parse_args() -> Result<(PathBuf, bool)> {
     Ok((PathBuf::from(args.remove(0)), false))
 }
 
+/// 从 `server.toml` 加载 Agent 选项（含默认 state_dir=`.myssh_agent`）。
 fn load_server_opts(path: &std::path::Path) -> Result<agent::AgentOptions> {
     #[derive(serde::Deserialize)]
     struct ServerToml {
@@ -98,6 +101,7 @@ fn load_server_opts(path: &std::path::Path) -> Result<agent::AgentOptions> {
     })
 }
 
+/// 按 mode 得到 SSH 地址：`direct` 直连，`peer` 则先开 PORT_FORWARD 本地端口。
 async fn open_addr(cfg: &Config) -> Result<String> {
     match cfg.mode.as_str() {
         "direct" => Ok(format!("{}:{}", cfg.host, cfg.port)),
@@ -116,6 +120,7 @@ async fn open_addr(cfg: &Config) -> Result<String> {
     }
 }
 
+/// 入口：`myssh server …` 跑 Agent；否则读 client 配置开隧道并进入 SSH shell。
 #[tokio::main]
 async fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();

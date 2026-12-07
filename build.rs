@@ -1,3 +1,5 @@
+//! 编译期把 `hbb/protos/*.proto` 生成到 OUT_DIR，供 `src/hbb/*_proto.rs` include。
+
 fn main() {
     let out_dir = format!("{}/protos", std::env::var("OUT_DIR").unwrap());
     std::fs::create_dir_all(&out_dir).unwrap();

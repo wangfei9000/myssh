@@ -79,6 +79,7 @@ struct Identity {
     uuid: Vec<u8>,
 }
 
+/// Agent 主循环：加载身份、打印 id，断线后自动重连 rendezvous。
 pub async fn run_agent(opts: AgentOptions) -> Result<()> {
     let _ = sodiumoxide::init();
     std::fs::create_dir_all(&opts.state_dir)
@@ -107,6 +108,7 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
     }
 }
 
+/// UDP 注册并监听 PunchHole / RequestRelay；定时 RegisterPk / RegisterPeer 保活。
 async fn register_loop(opts: &AgentOptions, identity: &Identity) -> Result<()> {
     // Open-source hbbs only accepts RegisterPk over UDP 21116; TCP answers NOT_SUPPORT.
     let host = check_port(&opts.id_server, RENDEZVOUS_PORT);
@@ -219,6 +221,7 @@ async fn register_loop(opts: &AgentOptions, identity: &Identity) -> Result<()> {
     }
 }
 
+/// 向 hbbs 登记 id + machine uuid + 签名公钥（首次或密钥未确认时）。
 async fn register_pk(
     socket: &mut FramedSocket,
     addr: SocketAddr,
@@ -236,6 +239,7 @@ async fn register_pk(
     Ok(())
 }
 
+/// 密钥已确认后的周期性在线心跳。
 async fn register_peer(
     socket: &mut FramedSocket,
     addr: SocketAddr,
@@ -251,6 +255,7 @@ async fn register_peer(
     Ok(())
 }
 
+/// 收到打洞请求：本实现始终走中继（与控制端 force-relay 对齐）。
 async fn handle_punch_hole(opts: &AgentOptions, identity: &Identity, ph: PunchHole) -> Result<()> {
     // Always relay (matches controller force-relay).
     let relay_server = if !ph.relay_server.is_empty() {
@@ -276,6 +281,7 @@ async fn handle_punch_hole(opts: &AgentOptions, identity: &Identity, ph: PunchHo
     .await
 }
 
+/// 控制端经 hbbs 下发的中继请求，按 uuid 上 hbbr。
 async fn handle_request_relay(
     opts: &AgentOptions,
     identity: &Identity,
@@ -300,6 +306,7 @@ async fn handle_request_relay(
     .await
 }
 
+/// 通知 hbbs → 连接 hbbr → 身份握手 → 进入 PORT_FORWARD 服务。
 async fn create_relay_and_serve(
     opts: &AgentOptions,
     identity: &Identity,
@@ -357,6 +364,7 @@ async fn create_relay_and_serve(
     serve_port_forward(opts, identity, stream).await
 }
 
+/// 发送 SignedId，协商会话密钥（Encrypt / kx）；与官方服务端握手兼容。
 async fn identity_handshake(stream: &mut Stream, identity: &Identity) -> Result<()> {
     let (our_pk_b, our_sk_b) = box_::gen_keypair();
     let advertised = tcp::KX_VERSION_LATEST;
@@ -420,6 +428,7 @@ async fn identity_handshake(stream: &mut Stream, identity: &Identity) -> Result<
     Ok(())
 }
 
+/// Hash / LoginRequest(PortForward) 校验通过后，连本机 forward 目标并 set_raw 泵数据。
 async fn serve_port_forward(
     opts: &AgentOptions,
     identity: &Identity,
@@ -589,6 +598,7 @@ async fn serve_port_forward(
     }
 }
 
+/// 向控制端回 LoginResponse 错误。
 async fn send_login_error(stream: &mut Stream, err: &str) -> Result<()> {
     let mut msg = Message::new();
     msg.set_login_response(LoginResponse {
@@ -599,6 +609,7 @@ async fn send_login_error(stream: &mut Stream, err: &str) -> Result<()> {
     Ok(())
 }
 
+/// 本地 TCP（sshd 等）与中继 Stream 之间的原始字节双向转发。
 async fn run_forward(
     forward: &mut Framed<TcpStream, BytesCodec>,
     stream: &mut Stream,
@@ -622,6 +633,7 @@ async fn run_forward(
     Ok(())
 }
 
+/// 校验控制端密码摘要：SHA256(SHA256(password||salt)||challenge)。
 fn verify_password(password: &str, salt: &str, challenge: &str, digest: &[u8]) -> bool {
     if password.is_empty() || digest.is_empty() {
         return false;
@@ -636,6 +648,7 @@ fn verify_password(password: &str, salt: &str, challenge: &str, digest: &[u8]) -
     hasher2.finalize()[..] == *digest
 }
 
+/// 从 `state_dir/identity.json` 加载或新建身份；uuid 固定为 machine_uid。
 fn load_or_create_identity(opts: &AgentOptions) -> Result<Identity> {
     let path = opts.state_dir.join("identity.json");
     if path.is_file() {
@@ -704,6 +717,7 @@ fn load_or_create_identity(opts: &AgentOptions) -> Result<Identity> {
     Ok(Identity { id, sk, pk, uuid })
 }
 
+/// 持久化 id / 签名密钥对 / uuid（base64）。
 fn save_identity(
     path: &Path,
     id: &str,
@@ -721,12 +735,14 @@ fn save_identity(
     Ok(())
 }
 
+/// 生成 9 位数字 id（风格接近 RustDesk）。
 fn generate_id() -> String {
     // 9-digit style similar to RustDesk.
     let n = (OsRng.next_u32() % 900_000_000) + 100_000_000;
     n.to_string()
 }
 
+/// 供 `tokio::spawn` 使用的 Identity 深拷贝。
 fn clone_identity(id: &Identity) -> Identity {
     Identity {
         id: id.id.clone(),
@@ -736,6 +752,7 @@ fn clone_identity(id: &Identity) -> Identity {
     }
 }
 
+/// 生成 Hash 用的随机 salt / challenge。
 fn random_alnum(len: usize) -> String {
     const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     let mut out = String::with_capacity(len);

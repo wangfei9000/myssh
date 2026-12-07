@@ -6,6 +6,7 @@ use std::net::TcpStream;
 use anyhow::{bail, Context, Result};
 use ssh2::Session;
 
+/// TCP 连接 `addr` 后做 SSH 握手与密码认证，返回已认证的 `Session`。
 pub fn connect_session(addr: &str, username: &str, password: &str) -> Result<Session> {
     let tcp = TcpStream::connect(addr).with_context(|| format!("tcp {addr}"))?;
     // No short SO_RCVTIMEO: on macOS a timed-out recv surfaces as EAGAIN (os error 35).
@@ -21,6 +22,7 @@ pub fn connect_session(addr: &str, username: &str, password: &str) -> Result<Ses
     Ok(sess)
 }
 
+/// 非阻塞读写下可忽略的短暂错误（WouldBlock / EAGAIN，含 macOS 35）。
 pub fn is_again(err: &std::io::Error) -> bool {
     matches!(
         err.kind(),

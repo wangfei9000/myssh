@@ -8,11 +8,13 @@ use ssh2::Session;
 
 use crate::ssh::{connect_session, is_again};
 
+/// 连上 `addr` 后进入交互式 SSH shell（阻塞，应在 `spawn_blocking` 中调用）。
 pub fn interactive_shell(addr: &str, username: &str, password: &str) -> Result<()> {
     let sess = connect_session(addr, username, password)?;
     run_shell(sess)
 }
 
+/// 申请 PTY、开 shell，在 raw 模式下双向泵 stdin/stdout ↔ SSH channel。
 fn run_shell(sess: Session) -> Result<()> {
     let (cols, rows) = tty_size();
     let mut channel = sess.channel_session()?;
@@ -90,6 +92,7 @@ struct RawMode {
 }
 
 impl RawMode {
+    /// 将 stdin 设为 raw；非 TTY 时 no-op。Drop 时恢复。
     fn enter() -> Result<Self> {
         let fd = libc::STDIN_FILENO;
         let original_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -134,6 +137,7 @@ impl Drop for RawMode {
     }
 }
 
+/// 当前终端列×行；失败则回落 80×24。
 fn tty_size() -> (u32, u32) {
     let mut ws = libc::winsize {
         ws_row: 24,
@@ -149,6 +153,7 @@ fn tty_size() -> (u32, u32) {
     (80, 24)
 }
 
+/// `select` 等待 stdin 可读，超时返回 `false`。
 fn stdin_ready(timeout_ms: i64) -> Result<bool> {
     let mut fds = unsafe { std::mem::zeroed::<libc::fd_set>() };
     unsafe {

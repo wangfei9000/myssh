@@ -53,6 +53,7 @@ fn default_ssh_port() -> u16 {
 }
 
 impl Config {
+    /// 读取并校验 `client.toml`。
     pub fn load(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("read config {}", path.display()))?;
@@ -62,6 +63,7 @@ impl Config {
         Ok(cfg)
     }
 
+    /// 校验 mode / 必填字段。
     fn validate(&self) -> Result<()> {
         match self.mode.as_str() {
             "peer" => {
@@ -82,6 +84,7 @@ impl Config {
         Ok(())
     }
 
+    /// 中继地址；空则回落到 `id_server`。
     pub fn relay_server(&self) -> String {
         if self.relay_server.is_empty() {
             self.id_server.clone()
