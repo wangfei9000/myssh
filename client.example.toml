@@ -16,3 +16,27 @@ port = 22
 
 ssh_user = ""
 ssh_password = ""      # SSH 密码
+
+# ── 端口映射（本地端口 → 被控端端口）────────────────────────────
+# forward_only = true 时只跑映射，不进入 SSH shell（此时 ssh_user 可省略）
+forward_only = false
+# 单条规则的最大并发连接数，超出即立刻拒绝
+forward_concurrency = 8
+# 单条连接建立隧道 + 登录的总超时（毫秒）
+forward_connect_timeout = 18000
+
+# 每新连接独立握手一次（约 2 个 RTT），详见 docs/PORT_FORWARD.md
+
+# [[forward]]
+# name = "web"                    # 可选，仅用于日志与启动打印
+# listen = "127.0.0.1:8080"       # 也可写 "8080"（默认 127.0.0.1）或 "[::1]:8080"
+# remote_host = "127.0.0.1"       # 被控端视角的目标
+# remote_port = 80
+
+# 另一种写法：bind + local_port（与 listen 二选一）
+# [[forward]]
+# name = "mysql"
+# bind = "127.0.0.1"
+# local_port = 0                  # 0 = 由内核分配，启动时打印实际端口
+# remote_host = "10.0.0.12"
+# remote_port = 3306

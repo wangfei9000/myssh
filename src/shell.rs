@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use ssh2::Session;
 
-use crate::ssh::{connect_session, is_again};
+use crate::ssh::{connect_session, is_again, is_disconnect};
 
 /// 连上 `addr` 后进入交互式 SSH shell（阻塞，应在 `spawn_blocking` 中调用）。
 pub fn interactive_shell(addr: &str, username: &str, password: &str) -> Result<()> {
@@ -21,11 +21,7 @@ fn run_shell(sess: Session) -> Result<()> {
     let mut channel = sess.channel_session()?;
     // 申请 xterm-256color 伪终端，支持彩色输出、光标控制及 vim/top 等全屏程序
     channel
-        .request_pty(
-            "xterm-256color",
-            None,
-            Some((cols as u32, rows as u32, 0, 0)),
-        )
+        .request_pty("xterm-256color", None, Some((cols, rows, 0, 0)))
         .context("pty")?;
     // 在该 channel 上启动远端交互式登录 shell
     channel.shell().context("shell")?;
@@ -40,7 +36,12 @@ fn run_shell(sess: Session) -> Result<()> {
     let mut in_buf = [0u8; 4096];
     let mut out_buf = [0u8; 4096];
 
-    loop {
+    // 远端退出时 sshd 先发 EOF 再关 TCP；本地可能在观察到 `eof()` 之前先拿到
+    // libssh2 的 socket 层错误。这类错误等同「会话已结束」，按正常退出处理。
+    // `aborted` 标记会话是否在未观察到 EOF 的情况下被断开，用于决定是否还要
+    // 走一次可能阻塞的优雅关闭。
+    let mut aborted = false;
+    'session: loop {
         // 1. 远端 → 本地：非阻塞读取 SSH 输出并立刻刷新到 stdout
         match channel.read(&mut out_buf) {
             Ok(0) => {
@@ -54,6 +55,14 @@ fn run_shell(sess: Session) -> Result<()> {
             }
             // 当前暂无远端输出（WouldBlock / EAGAIN），直接跳过
             Err(ref e) if is_again(e) => {}
+            // 连接已被对端关闭：输出已读完，正常退出而不是报错。
+            // 远端 `exit` 与隧道异常断开在 libssh2 层无法可靠区分（两者都可能
+            // 在 EOF 消息被处理前先暴露 socket 错误），因此统一按会话结束处理。
+            Err(ref e) if is_disconnect(e) => {
+                log::debug!("session ended: {e}");
+                aborted = !channel.eof();
+                break;
+            }
             Err(e) => return Err(e.into()),
         }
 
@@ -76,6 +85,12 @@ fn run_shell(sess: Session) -> Result<()> {
                                 // 发送缓冲区暂满，短暂退避 2ms 后重试
                                 std::thread::sleep(Duration::from_millis(2));
                             }
+                            // 写不进去说明会话已断，停止泵数据
+                            Err(ref e) if is_disconnect(e) => {
+                                log::debug!("session write ended: {e}");
+                                aborted = true;
+                                break 'session;
+                            }
                             Err(e) => return Err(e.into()),
                         }
                     }
@@ -91,10 +106,16 @@ fn run_shell(sess: Session) -> Result<()> {
         }
     }
 
-    // 切回阻塞模式，优雅关闭 SSH channel 并等待远端确认
-    sess.set_blocking(true);
-    let _ = channel.close();
-    let _ = channel.wait_close();
+    // 优雅关闭 channel 并等待远端确认。
+    // 会话已被异常断开时，切回阻塞模式会让 `wait_close` 卡在一个没有响应的
+    // socket 上，因此只在会话正常结束（已见到 EOF）时才做这一步。
+    if aborted {
+        let _ = channel.close();
+    } else {
+        sess.set_blocking(true);
+        let _ = channel.close();
+        let _ = channel.wait_close();
+    }
     Ok(())
 }
 
