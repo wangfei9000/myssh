@@ -152,9 +152,19 @@ cp client.example.toml client.toml
 
 ### 日志
 
+程序使用 `env_logger`，日志**默认输出到终端标准错误（`stderr`）**，不会自动写入日志文件；默认级别为 `info`，可通过环境变量 `RUST_LOG` 调整（`debug` / `info` / `warn` / `error` / `off`）：
+
 ```bash
 RUST_LOG=debug ./scripts/run.sh server
 RUST_LOG=info,myssh=debug ./target/release/myssh client.toml
+RUST_LOG=off ./scripts/run.sh
+```
+
+如需保存日志到文件，或避免控制端后台日志干扰交互式 SSH 界面，可重定向 `stderr`（`2>`）：
+
+```bash
+./scripts/run.sh server 2> agent.log
+./scripts/run.sh 2> client.log
 ```
 
 ---
