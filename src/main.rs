@@ -34,16 +34,19 @@ fn parse_args() -> Result<(PathBuf, bool)> {
     }
     if matches!(args[0].as_str(), "help" | "-h" | "--help") {
         print_usage();
+        // 以空错误消息通知 main 正常退出，不打印 Error 前缀
         bail!("");
     }
     if args[0] == "server" {
         args.remove(0);
+        // server 模式下缺省读取 server.toml
         let path = args
             .first()
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("server.toml"));
         return Ok((path, true));
     }
+    // 其余情况将首个参数视为自定义客户端配置文件路径
     Ok((PathBuf::from(args.remove(0)), false))
 }
 
@@ -82,6 +85,7 @@ fn load_server_opts(path: &std::path::Path) -> Result<agent::AgentOptions> {
     if t.password.is_empty() {
         bail!("password is required");
     }
+    // 未指定 state_dir 时，默认落在配置文件同级目录的 `.myssh_agent` 下，用来存放 identity.json
     let state_dir = if t.state_dir.is_empty() {
         path.parent()
             .unwrap_or_else(|| std::path::Path::new("."))
@@ -104,7 +108,9 @@ fn load_server_opts(path: &std::path::Path) -> Result<agent::AgentOptions> {
 /// 按 mode 得到 SSH 地址：`direct` 直连，`peer` 则先开 PORT_FORWARD 本地端口。
 async fn open_addr(cfg: &Config) -> Result<String> {
     match cfg.mode.as_str() {
+        // direct 模式：直接连目标 SSH 主机端口，不经过 hbbs/hbbr
         "direct" => Ok(format!("{}:{}", cfg.host, cfg.port)),
+        // peer 模式：在本地 127.0.0.1:0 起监听并在后台建立 RustDesk 中继转发
         "peer" => client::open_port_forward(ConnectOptions {
             peer_id: cfg.peer_id.clone(),
             password: cfg.password.clone(),
@@ -123,24 +129,29 @@ async fn open_addr(cfg: &Config) -> Result<String> {
 /// 入口：`myssh server …` 跑 Agent；否则读 client 配置开隧道并进入 SSH shell。
 #[tokio::main]
 async fn main() -> Result<()> {
+    // 默认日志级别 info，可通过环境变量 RUST_LOG=debug 覆盖
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let (config_path, is_server) = match parse_args() {
         Ok(v) => v,
+        // help 分支返回空错误，视为正常退出
         Err(e) if e.to_string().is_empty() => return Ok(()),
         Err(e) => return Err(e),
     };
 
+    // 被控端分支：运行常驻 Agent，持续向 hbbs 注册并接受中继转发
     if is_server {
         return agent::run_agent(load_server_opts(&config_path)?).await;
     }
 
+    // 控制端分支：准备 SSH 目标地址（直连或本地转发端口）
     let cfg = Config::load(&config_path)?;
     let addr = open_addr(&cfg).await?;
     log::info!("SSH {}@{}", cfg.ssh_user, addr);
 
     let user = cfg.ssh_user.clone();
     let pass = cfg.ssh_password.clone();
+    // libssh2 与终端 select/raw 均为同步阻塞操作，必须放到 blocking 线程池避免阻塞 Tokio 转发协程
     tokio::task::spawn_blocking(move || shell::interactive_shell(&addr, &user, &pass))
         .await
         .context("join")??;

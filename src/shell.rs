@@ -16,8 +16,10 @@ pub fn interactive_shell(addr: &str, username: &str, password: &str) -> Result<(
 
 /// 申请 PTY、开 shell，在 raw 模式下双向泵 stdin/stdout ↔ SSH channel。
 fn run_shell(sess: Session) -> Result<()> {
+    // 获取本地终端窗口尺寸，用于在远端申请匹配大小的伪终端（PTY）
     let (cols, rows) = tty_size();
     let mut channel = sess.channel_session()?;
+    // 申请 xterm-256color 伪终端，支持彩色输出、光标控制及 vim/top 等全屏程序
     channel
         .request_pty(
             "xterm-256color",
@@ -25,9 +27,13 @@ fn run_shell(sess: Session) -> Result<()> {
             Some((cols as u32, rows as u32, 0, 0)),
         )
         .context("pty")?;
+    // 在该 channel 上启动远端交互式登录 shell
     channel.shell().context("shell")?;
+    // 切换为非阻塞模式：单线程循环需同时处理远端输出与本地输入，避免读 channel 卡死
     sess.set_blocking(false);
 
+    // 进入终端 raw 模式（关闭回显、行缓冲与 Ctrl-C 信号拦截，逐字节直传远端）
+    // 下划线命名 `_raw` 保留守卫直到函数返回，触发 Drop 自动恢复原终端状态
     let _raw = RawMode::enter()?;
     let mut stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
@@ -35,6 +41,7 @@ fn run_shell(sess: Session) -> Result<()> {
     let mut out_buf = [0u8; 4096];
 
     loop {
+        // 1. 远端 → 本地：非阻塞读取 SSH 输出并立刻刷新到 stdout
         match channel.read(&mut out_buf) {
             Ok(0) => {
                 if channel.eof() {
@@ -45,23 +52,28 @@ fn run_shell(sess: Session) -> Result<()> {
                 stdout.write_all(&out_buf[..n])?;
                 let _ = stdout.flush();
             }
+            // 当前暂无远端输出（WouldBlock / EAGAIN），直接跳过
             Err(ref e) if is_again(e) => {}
             Err(e) => return Err(e.into()),
         }
 
+        // 2. 本地 → 远端：用 select 等待 stdin 最多 5ms（既保证按键及时响应，又避免死循环空转占满 CPU）
         if stdin_ready(5)? {
             match stdin.read(&mut in_buf) {
                 Ok(0) => {
+                    // 本地 stdin 到达 EOF，通知远端关闭输入流并结束会话
                     let _ = channel.send_eof();
                     break;
                 }
                 Ok(n) => {
+                    // 非阻塞写可能只发送部分字节或遇到 EAGAIN，需循环直到全部写入完成
                     let mut off = 0;
                     while off < n {
                         match channel.write(&in_buf[off..n]) {
                             Ok(0) => break,
                             Ok(w) => off += w,
                             Err(ref e) if is_again(e) => {
+                                // 发送缓冲区暂满，短暂退避 2ms 后重试
                                 std::thread::sleep(Duration::from_millis(2));
                             }
                             Err(e) => return Err(e.into()),
@@ -73,17 +85,20 @@ fn run_shell(sess: Session) -> Result<()> {
             }
         }
 
+        // 远端 shell 已退出（发送 EOF）时跳出循环
         if channel.eof() {
             break;
         }
     }
 
+    // 切回阻塞模式，优雅关闭 SSH channel 并等待远端确认
     sess.set_blocking(true);
     let _ = channel.close();
     let _ = channel.wait_close();
     Ok(())
 }
 
+/// 终端 raw 模式 RAII 守卫：进入时保存原始属性，Drop 时自动恢复。
 struct RawMode {
     fd: i32,
     original: libc::termios,
@@ -95,7 +110,9 @@ impl RawMode {
     /// 将 stdin 设为 raw；非 TTY 时 no-op。Drop 时恢复。
     fn enter() -> Result<Self> {
         let fd = libc::STDIN_FILENO;
+        // 保存 stdin 原始文件描述符标志，便于退出时还原
         let original_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        // 非交互式终端（例如管道或文件重定向输入）无需切换 raw 模式
         if unsafe { libc::isatty(fd) } == 0 {
             return Ok(Self {
                 fd,
@@ -104,10 +121,12 @@ impl RawMode {
                 active: false,
             });
         }
+        // 读取当前终端属性并备份
         let mut original = unsafe { std::mem::zeroed::<libc::termios>() };
         if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
             bail!("tcgetattr");
         }
+        // 基于原属性构造 raw 配置（禁用规范行缓冲、本地回显及特殊信号字符处理）并立即生效
         let mut raw = original;
         unsafe { libc::cfmakeraw(&mut raw) };
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
@@ -124,6 +143,7 @@ impl RawMode {
 
 impl Drop for RawMode {
     fn drop(&mut self) {
+        // 无论正常退出还是中途报错返回，都还原终端属性，避免退出后本地终端无回显或错乱
         if self.active {
             unsafe {
                 libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
@@ -145,6 +165,7 @@ fn tty_size() -> (u32, u32) {
         ws_xpixel: 0,
         ws_ypixel: 0,
     };
+    // 通过 ioctl(TIOCGWINSZ) 向内核查询当前 stdout 终端窗口的列数和行数
     unsafe {
         if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0 {
             return (ws.ws_col as u32, ws.ws_row as u32);
@@ -155,6 +176,7 @@ fn tty_size() -> (u32, u32) {
 
 /// `select` 等待 stdin 可读，超时返回 `false`。
 fn stdin_ready(timeout_ms: i64) -> Result<bool> {
+    // 初始化读事件集合，只监听 STDIN_FILENO
     let mut fds = unsafe { std::mem::zeroed::<libc::fd_set>() };
     unsafe {
         libc::FD_ZERO(&mut fds);
@@ -164,6 +186,7 @@ fn stdin_ready(timeout_ms: i64) -> Result<bool> {
         tv_sec: (timeout_ms / 1000) as libc::time_t,
         tv_usec: ((timeout_ms % 1000) * 1000) as libc::suseconds_t,
     };
+    // 阻塞最多 timeout_ms 毫秒等待 stdin 就绪
     let n = unsafe {
         libc::select(
             libc::STDIN_FILENO + 1,
@@ -175,6 +198,7 @@ fn stdin_ready(timeout_ms: i64) -> Result<bool> {
     };
     if n < 0 {
         let err = std::io::Error::last_os_error();
+        // 被系统信号中断（EINTR）等短暂情况视为本轮无输入，继续主循环
         if is_again(&err) {
             return Ok(false);
         }

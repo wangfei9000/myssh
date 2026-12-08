@@ -11,27 +11,37 @@ pub struct Config {
     /// `peer` = hbbs/hbbr PORT_FORWARD → remote_host:remote_port；`direct` = 直连 host:port
     #[serde(default = "default_mode")]
     pub mode: String,
+    /// 目标被控端 Agent ID（mode=peer 时必填）
     #[serde(default)]
     pub peer_id: String,
-    /// RustDesk connection password (not SSH password).
+    /// RustDesk 连接密码（非系统 SSH 密码）
     #[serde(default)]
     pub password: String,
+    /// hbbs 信令服务器地址（默认补端口 21116）
     #[serde(default)]
     pub id_server: String,
+    /// hbbr 中继服务器地址（留空则回落为 id_server）
     #[serde(default)]
     pub relay_server: String,
+    /// hbbs 公钥（base64，用于信令加密与验签 Agent 身份）
     #[serde(default)]
     pub key: String,
+    /// 被控端侧要转发的内部目标主机（默认 127.0.0.1）
     #[serde(default = "default_remote_host")]
     pub remote_host: String,
+    /// 被控端侧要转发的内部目标端口（默认 22）
     #[serde(default = "default_remote_port")]
     pub remote_port: i32,
+    /// mode=direct 时直连的 SSH 主机
     #[serde(default = "default_remote_host")]
     pub host: String,
+    /// mode=direct 时直连的 SSH 端口
     #[serde(default = "default_ssh_port")]
     pub port: u16,
+    /// 远端系统 SSH 登录用户名（必填）
     #[serde(default)]
     pub ssh_user: String,
+    /// 远端系统 SSH 登录密码
     #[serde(default)]
     pub ssh_password: String,
 }

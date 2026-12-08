@@ -3,11 +3,13 @@
 use crate::{bail, tcp, ResultType};
 use sodiumoxide::crypto::secretbox::Key;
 
+/// 统一传输层流抽象（从 hbb_common 裁剪后仅保留 TCP 变体）。
 pub enum Stream {
     Tcp(tcp::FramedStream),
 }
 
 impl Stream {
+    /// 关闭 RustDesk 帧头与外层加密，切换为原始字节透传模式。
     #[inline]
     pub fn set_raw(&mut self) {
         match self {
@@ -15,6 +17,7 @@ impl Stream {
         }
     }
 
+    /// 发送原始字节块（raw 模式下直接透传）。
     #[inline]
     pub async fn send_bytes(&mut self, bytes: bytes::Bytes) -> ResultType<()> {
         match self {
@@ -22,6 +25,7 @@ impl Stream {
         }
     }
 
+    /// 启用 KX v0 单密钥双向加密。
     #[inline]
     pub fn set_key(&mut self, key: Key) {
         match self {
@@ -29,8 +33,7 @@ impl Stream {
         }
     }
 
-    /// The stream key for the key exchange version in `t.picked`: version 0 is `set_key`, and
-    /// version 1 derives one key per direction from the transcript.
+    /// 按协商出的 `t.picked` 版本启用加密：v0 共用单密钥，v1 基于握手抄本派生双向独立子密钥。
     #[inline]
     pub fn set_negotiated_key(
         &mut self,
@@ -50,6 +53,7 @@ impl Stream {
         }
     }
 
+    /// 当前流是否处于外层 secretbox 加密状态。
     #[inline]
     pub fn is_secured(&self) -> bool {
         match self {
@@ -57,6 +61,7 @@ impl Stream {
         }
     }
 
+    /// 带毫秒超时读取下一帧，超时返回 `None`。
     #[inline]
     pub async fn next_timeout(
         &mut self,
@@ -67,6 +72,7 @@ impl Stream {
         }
     }
 
+    /// 序列化并发送 protobuf 消息（若已加密会自动加解密）。
     #[inline]
     pub async fn send(&mut self, msg: &impl protobuf::Message) -> ResultType<()> {
         match self {
@@ -74,6 +80,7 @@ impl Stream {
         }
     }
 
+    /// 异步读取下一帧（或 raw 模式下的一块原始字节）。
     #[inline]
     pub async fn next(&mut self) -> Option<Result<bytes::BytesMut, std::io::Error>> {
         match self {

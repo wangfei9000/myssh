@@ -2,11 +2,12 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::io;
 use tokio_util::codec::{Decoder, Encoder};
 
-// Bound speculative allocation from untrusted frame headers.
+// 限制单次由不可信帧头触发的缓冲区预分配上限，防止恶意超大帧头导致 OOM
 const MAX_PREALLOCATED_PAYLOAD_LEN: usize = 256 * 1024;
-/// Largest payload representable by the four-byte RustDesk frame header.
+/// 4 字节 RustDesk 变长帧头能表示的最大负载长度（约 1GB）
 pub const MAX_FRAME_LENGTH: usize = 0x3FFF_FFFF;
 
+/// RustDesk 变长帧头编解码器；调用 `set_raw` 后切换为无帧头的原始字节透传模式。
 #[derive(Debug, Clone, Copy)]
 pub struct BytesCodec {
     state: DecodeState,
@@ -15,7 +16,9 @@ pub struct BytesCodec {
 
 #[derive(Debug, Clone, Copy)]
 enum DecodeState {
+    /// 等待解析下一个变长长度帧头
     Head,
+    /// 已读完帧头，等待凑齐指定字节数的帧体
     Data(usize),
 }
 
@@ -27,14 +30,17 @@ impl BytesCodec {
         }
     }
 
+    /// 切为原始字节透传模式（不再读写 RustDesk 帧头，供 PORT_FORWARD 认证后使用）。
     pub fn set_raw(&mut self) {
         self.raw = true;
     }
 
+    /// 解析 1~4 字节小端变长帧头：首字节低 2 位决定帧头字节数，其余高位右移 2 位即负载长度。
     fn decode_head(&mut self, src: &mut BytesMut) -> io::Result<Option<usize>> {
         if src.is_empty() {
             return Ok(None);
         }
+        // 低 2 位 (0..=3) + 1 = 帧头总长度（1~4 字节）
         let head_len = ((src[0] & 0x3) + 1) as usize;
         if src.len() < head_len {
             return Ok(None);
@@ -49,10 +55,10 @@ impl BytesCodec {
         if head_len > 3 {
             n |= (src[3] as usize) << 24;
         }
+        // 去掉低 2 位标志，得到真实负载字节数
         n >>= 2;
         src.advance(head_len);
-        // Do not reserve the full header-declared length: a peer can advertise a huge
-        // frame and force excessive allocation before sending the payload.
+        // 避免按帧头声明长度一次性过度预分配内存，单次上限钳制在 256KB
         src.reserve(
             n.saturating_sub(src.len())
                 .min(MAX_PREALLOCATED_PAYLOAD_LEN),
@@ -60,6 +66,7 @@ impl BytesCodec {
         Ok(Some(n))
     }
 
+    /// 缓冲区凑齐 `n` 字节后切出一整帧返回；不足则等待后续数据到达。
     fn decode_data(&self, n: usize, src: &mut BytesMut) -> io::Result<Option<BytesMut>> {
         if src.len() < n {
             return Ok(None);
@@ -73,6 +80,7 @@ impl Decoder for BytesCodec {
     type Error = io::Error;
 
     fn decode(&mut self, src: &mut BytesMut) -> Result<Option<BytesMut>, io::Error> {
+        // raw 模式：直接把当前可读字节整块吐出，不拆帧
         if self.raw {
             if !src.is_empty() {
                 let len = src.len();
@@ -106,11 +114,13 @@ impl Encoder<Bytes> for BytesCodec {
     type Error = io::Error;
 
     fn encode(&mut self, data: Bytes, buf: &mut BytesMut) -> Result<(), io::Error> {
+        // raw 模式：不加长度前缀，原样写入
         if self.raw {
             buf.reserve(data.len());
             buf.put(data);
             return Ok(());
         }
+        // 按负载大小选择 1/2/3/4 字节小端变长帧头（低 2 位编码字节数-1）
         if data.len() <= 0x3F {
             buf.put_u8((data.len() << 2) as u8);
         } else if data.len() <= 0x3FFF {

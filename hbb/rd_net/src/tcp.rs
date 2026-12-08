@@ -54,15 +54,18 @@ pub struct KxTranscript<'a> {
     pub picked: u32,
 }
 
-/// The sending key, the send and receive counters, and the receiving key where it differs.
+/// `(发送密钥, 发送序号, 接收序号, 可选独立接收密钥)`。
+/// KX v0 时第 4 项为 `None`（收发共用同一密钥）；KX v1 时收发各自独立子密钥。
 #[derive(Clone)]
 pub struct Encrypt(pub Key, pub u64, pub u64, Option<Key>);
 
+/// 带 RustDesk 帧编解码与可选会话加密的异步 TCP 流。
 pub struct FramedStream(
     pub Framed<DynTcpStream, BytesCodec>,
     pub Option<Encrypt>,
 );
 
+/// 创建并绑定本地 TCP Socket（可选启用 SO_REUSEADDR / SO_REUSEPORT）。
 pub(crate) fn new_socket(addr: SocketAddr, reuse: bool) -> Result<TcpSocket, std::io::Error> {
     let socket = match addr {
         SocketAddr::V4(..) => TcpSocket::new_v4()?,
@@ -77,6 +80,7 @@ pub(crate) fn new_socket(addr: SocketAddr, reuse: bool) -> Result<TcpSocket, std
     Ok(socket)
 }
 
+/// 返回匹配地址族的未指定绑定地址（`0.0.0.0:0` 或 `[::]:0`）。
 #[inline]
 pub fn any_listen_addr(is_ipv4: bool) -> SocketAddr {
     if is_ipv4 {
@@ -87,6 +91,7 @@ pub fn any_listen_addr(is_ipv4: bool) -> SocketAddr {
 }
 
 impl FramedStream {
+    /// 解析目标地址并按顺序尝试 TCP 连接，成功后开启 `TCP_NODELAY` 并包装为 `FramedStream`。
     pub async fn new<T: ToSocketAddrs + std::fmt::Display>(
         remote_addr: T,
         local_addr: Option<SocketAddr>,
@@ -107,6 +112,7 @@ impl FramedStream {
         anyhow::bail!(format!("Failed to connect to {remote_addr}"));
     }
 
+    /// 切换为原始字节透传模式：同时关闭帧头与外层 secretbox 加密（认证后由上层 SSH 加密）。
     pub fn set_raw(&mut self) {
         self.0.codec_mut().set_raw();
         self.1 = None;
@@ -116,11 +122,13 @@ impl FramedStream {
         self.1.is_some()
     }
 
+    /// 将 protobuf 消息序列化后发送（若已开启加密会自动加密）。
     #[inline]
     pub async fn send(&mut self, msg: &impl Message) -> ResultType<()> {
         self.send_raw(msg.write_to_bytes()?).await
     }
 
+    /// 发送字节载荷：若已设置会话密钥则先用 secretbox 加密再写入底层帧流。
     #[inline]
     pub async fn send_raw(&mut self, msg: Vec<u8>) -> ResultType<()> {
         let mut msg = msg;
@@ -131,12 +139,14 @@ impl FramedStream {
         Ok(())
     }
 
+    /// 直接发送原始字节块（raw 模式下透传，帧模式下带变长头但不走 Encrypt）。
     #[inline]
     pub async fn send_bytes(&mut self, bytes: Bytes) -> ResultType<()> {
         self.0.send(bytes).await?;
         Ok(())
     }
 
+    /// 读取下一帧（或 raw 模式下的字节块）；若已开启加密会自动递增序号并解密。
     #[inline]
     pub async fn next(&mut self) -> Option<Result<BytesMut, Error>> {
         let mut res = self.0.next().await;
@@ -150,6 +160,7 @@ impl FramedStream {
         res
     }
 
+    /// 带毫秒超时的 `next()`，超时返回 `None`。
     #[inline]
     pub async fn next_timeout(&mut self, ms: u64) -> Option<Result<BytesMut, Error>> {
         if let Ok(res) = timeout(ms, self.next()).await {
@@ -159,10 +170,12 @@ impl FramedStream {
         }
     }
 
+    /// 启用 KX v0 加密（收发共用同一密钥）。
     pub fn set_key(&mut self, key: Key) {
         self.1 = Some(Encrypt::new(key));
     }
 
+    /// 启用 KX v1 加密（基于握手抄本派生双向独立子密钥）。
     pub fn set_key_split(
         &mut self,
         key: Key,
@@ -173,6 +186,7 @@ impl FramedStream {
         Ok(())
     }
 
+    /// 将递增的 64 位帧序号按小端序写入前 8 字节作为 secretbox Nonce（其余补 0）。
     fn get_nonce(seqnum: u64) -> Nonce {
         let mut nonce = Nonce([0u8; secretbox::NONCEBYTES]);
         nonce.0[..std::mem::size_of_val(&seqnum)].copy_from_slice(&seqnum.to_le_bytes());
@@ -229,6 +243,7 @@ impl Encrypt {
         })
     }
 
+    /// 使用 keyed BLAKE2b（generichash）混合方向标志与握手抄本派生 32 字节方向子密钥。
     fn derive_subkey(key: &Key, direction: u8, t: &KxTranscript) -> ResultType<Key> {
         if t.initiator_pk.len() != box_::PUBLICKEYBYTES
             || t.responder_pk.len() != box_::PUBLICKEYBYTES
@@ -253,6 +268,7 @@ impl Encrypt {
         Ok(Key(subkey))
     }
 
+    /// 原地解密收到的帧（长度 <= 1 的空/心跳帧不加密，直接透传）。
     pub fn dec(&mut self, bytes: &mut BytesMut) -> Result<(), Error> {
         if bytes.len() <= 1 {
             return Ok(());
@@ -269,12 +285,14 @@ impl Encrypt {
         }
     }
 
+    /// 使用发送密钥与自增发送序号加密待发送帧（XSalsa20-Poly1305）。
     pub fn enc(&mut self, data: &[u8]) -> Vec<u8> {
         self.1 += 1;
         let nonce = FramedStream::get_nonce(self.1);
         secretbox::seal(data, &nonce, &self.0)
     }
 
+    /// 响应方用自身临时私钥 + 对端临时公钥解封 `box_::seal` 加密的 32 字节会话对称密钥。
     pub fn decode(
         symmetric_data: &[u8],
         their_pk_b: &[u8],

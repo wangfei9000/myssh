@@ -9,9 +9,11 @@ use std::net::SocketAddr;
 use tokio::net::{ToSocketAddrs, UdpSocket};
 use tokio_util::{codec::BytesCodec, udp::UdpFramed};
 
+/// 直连 UDP 异步报文封装（供 Agent 与 hbbs:21116 之间收发信令）。
 pub struct FramedSocket(UdpFramed<BytesCodec>);
 
 impl FramedSocket {
+    /// 绑定本地 UDP 地址并包装为 `UdpFramed`。
     pub async fn new<T: ToSocketAddrs>(addr: T) -> ResultType<Self> {
         let socket = UdpSocket::bind(addr)
             .await
@@ -19,7 +21,7 @@ impl FramedSocket {
         Ok(Self(UdpFramed::new(socket, BytesCodec::new())))
     }
 
-    /// Sends a serialized message through Direct UDP.
+    /// 将 protobuf 消息序列化并通过直连 UDP 发送到目标地址。
     #[inline]
     pub async fn send(&mut self, msg: &impl Message, addr: SocketAddr) -> ResultType<()> {
         let send_data = Bytes::from(msg.write_to_bytes()?);
@@ -27,6 +29,7 @@ impl FramedSocket {
         Ok(())
     }
 
+    /// 异步接收下一个 UDP 数据报，返回 `(字节内容, 发送方地址)`。
     #[inline]
     pub async fn next(&mut self) -> Option<ResultType<(BytesMut, SocketAddr)>> {
         match self.0.next().await {

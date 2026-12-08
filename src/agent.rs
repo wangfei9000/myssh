@@ -84,6 +84,7 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
     std::fs::create_dir_all(&opts.state_dir)
         .with_context(|| format!("create state dir {}", opts.state_dir.display()))?;
 
+    // 从 state_dir/identity.json 加载或首次生成长期身份（id + Ed25519 密钥对 + machine_uid）
     let identity = load_or_create_identity(&opts)?;
     log::info!(
         "agent id={} forward={}:{} rendezvous={}",
@@ -98,6 +99,7 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
     println!("  forward:  {}:{}", opts.forward_host, opts.forward_port);
     println!("Connect from controller with peer_id={}", identity.id);
 
+    // 断线保护：register_loop 异常退出后等待 3 秒自动重建 UDP 注册循环
     loop {
         match register_loop(&opts, &identity).await {
             Ok(()) => log::warn!("rendezvous loop ended; reconnecting"),
@@ -109,13 +111,14 @@ pub async fn run_agent(opts: AgentOptions) -> Result<()> {
 
 /// UDP 注册并监听 PunchHole / RequestRelay；定时 RegisterPk / RegisterPeer 保活。
 async fn register_loop(opts: &AgentOptions, identity: &Identity) -> Result<()> {
-    // Open-source hbbs only accepts RegisterPk over UDP 21116; TCP answers NOT_SUPPORT.
+    // 开源 hbbs 仅通过 UDP 21116 接受 RegisterPk（TCP 会回复 NOT_SUPPORT）
     let host = check_port(&opts.id_server, RENDEZVOUS_PORT);
     let (mut socket, addr) = new_udp_for(&host, CONNECT_TIMEOUT)
         .await
         .with_context(|| format!("udp bind for rendezvous {host}"))?;
     log::info!("UDP register to {host}");
 
+    // 标记 hbbs 是否已确认我们的 id/pk 注册；确认后改发轻量级 RegisterPeer 心跳
     let mut key_confirmed = false;
     register_pk(&mut socket, addr, identity).await?;
     let mut last_register_sent = Instant::now();
@@ -124,6 +127,7 @@ async fn register_loop(opts: &AgentOptions, identity: &Identity) -> Result<()> {
 
     loop {
         tokio::select! {
+            // 1. 接收 hbbs 下发的注册回执或控制端连接信令
             n = socket.next() => {
                 match n {
                     Some(Ok((bytes, _))) => {
@@ -167,12 +171,14 @@ async fn register_loop(opts: &AgentOptions, identity: &Identity) -> Result<()> {
                             }
                             Some(rendezvous_message::Union::RegisterPeerResponse(r)) => {
                                 last_register_resp = Some(Instant::now());
+                                // hbbs 重启或记录过期时会要求重新上报公钥
                                 if r.request_pk {
                                     key_confirmed = false;
                                     register_pk(&mut socket, addr, identity).await?;
                                     last_register_sent = Instant::now();
                                 }
                             }
+                            // 收到打洞请求：派生独立协程走中继，不阻塞主心跳循环
                             Some(rendezvous_message::Union::PunchHole(ph)) => {
                                 let opts = opts.clone();
                                 let identity = clone_identity(identity);
@@ -182,6 +188,7 @@ async fn register_loop(opts: &AgentOptions, identity: &Identity) -> Result<()> {
                                     }
                                 });
                             }
+                            // 收到中继请求：派生独立协程按控制端 uuid 上 hbbr
                             Some(rendezvous_message::Union::RequestRelay(rr)) => {
                                 let opts = opts.clone();
                                 let identity = clone_identity(identity);
@@ -198,6 +205,7 @@ async fn register_loop(opts: &AgentOptions, identity: &Identity) -> Result<()> {
                     None => bail!("udp socket closed"),
                 }
             }
+            // 2. 每秒检查心跳间隔（15s）与回执超时（3s），触发重注册或保活
             _ = timer.tick() => {
                 let expired = last_register_resp
                     .map(|x| x.elapsed().as_millis() as i64 >= REG_INTERVAL)
@@ -313,10 +321,9 @@ async fn create_relay_and_serve(
     socket_addr: Vec<u8>,
     initiate: bool,
 ) -> Result<()> {
-    // Mirror `RendezvousMediator::create_relay`: plain TCP RelayResponse to hbbs.
-    // Do NOT run secure_rendezvous here — open-source hbbs won't KeyExchange on this
-    // socket; waiting for it burns CONNECT_TIMEOUT and leaves a dead connection so the
-    // controller never learns our uuid (then identity_handshake times out).
+    // 1. 明文 TCP 连 hbbs 发送 RelayResponse（与官方 RendezvousMediator::create_relay 对齐）。
+    //    注意：此处绝不能执行 secure_rendezvous，因为开源 hbbs 不会在该连接上回 KeyExchange，
+    //    等待它会导致白白耗尽 CONNECT_TIMEOUT，控制端收不到 uuid 进而握手超时。
     let rendezvous = check_port(&opts.id_server, RENDEZVOUS_PORT);
     log::info!("RelayResponse → hbbs {rendezvous} initiate={initiate} uuid={uuid}");
     let mut rz = connect_tcp(&*rendezvous, CONNECT_TIMEOUT)
@@ -327,6 +334,7 @@ async fn create_relay_and_serve(
         version: VERSION.to_owned(),
         ..Default::default()
     };
+    // 由 PunchHole 主动发起中继时，需要把自生成的 uuid / relay_server / id 回传给控制端
     if initiate {
         rr.uuid = uuid.clone();
         rr.relay_server = relay_server.clone();
@@ -335,9 +343,10 @@ async fn create_relay_and_serve(
     let mut msg = RendezvousMessage::new();
     msg.set_relay_response(rr);
     rz.send(&msg).await.context("send RelayResponse")?;
-    // Drop TCP to hbbs; session continues on hbbr.
+    // 通知完毕立刻释放 hbbs TCP 连接，后续数据全部走 hbbr
     drop(rz);
 
+    // 2. 连接 hbbr 并以相同 uuid 注册中继隧道，等待 hbbr 桥接控制端
     let relay = check_port(&relay_server, RELAY_PORT);
     log::info!("connect hbbr {relay} uuid={uuid}");
     let mut stream = connect_tcp(&*relay, CONNECT_TIMEOUT)
@@ -354,16 +363,19 @@ async fn create_relay_and_serve(
         .await
         .context("send RequestRelay to hbbr")?;
 
+    // 3. 与控制端完成端到端身份验证及会话密钥协商
     log::info!("identity handshake (waiting for controller on uuid={uuid})");
     identity_handshake(&mut stream, identity)
         .await
         .context("identity handshake")?;
+    // 4. 完成密码认证后，连接本机目标端口并进入原始字节转发
     log::info!("identity ok; serving PORT_FORWARD");
     serve_port_forward(opts, identity, stream).await
 }
 
 /// 发送 SignedId，协商会话密钥（Encrypt / kx）；与官方服务端握手兼容。
 async fn identity_handshake(stream: &mut Stream, identity: &Identity) -> Result<()> {
+    // 生成本次会话临时 Curve25519 密钥对，并用长期 Ed25519 私钥签名 (id, pk, kx_version)
     let (our_pk_b, our_sk_b) = box_::gen_keypair();
     let advertised = tcp::KX_VERSION_LATEST;
     let mut msg_out = Message::new();
@@ -384,6 +396,7 @@ async fn identity_handshake(stream: &mut Stream, identity: &Identity) -> Result<
     });
     timeout(CONNECT_TIMEOUT, stream.send(&msg_out)).await??;
 
+    // 接收控制端发来的 PublicKey，解开其中密封的对称密钥并按协商版本启用加密
     match timeout(CONNECT_TIMEOUT, stream.next()).await? {
         Some(Ok(bytes)) => {
             let msg_in = Message::parse_from_bytes(&bytes)?;
@@ -397,6 +410,7 @@ async fn identity_handshake(stream: &mut Stream, identity: &Identity) -> Result<
                             pk.kx_version
                         );
                     }
+                    // Agent 作为密钥交换响应方（is_initiator=false）绑定握手抄本并开启加密
                     stream.set_negotiated_key(
                         key,
                         false,
@@ -408,6 +422,7 @@ async fn identity_handshake(stream: &mut Stream, identity: &Identity) -> Result<
                         },
                     )?;
                 } else if pk.asymmetric_value.is_empty() {
+                    // 控制端发来空公钥表示放弃加密，继续走明文认证
                     log::warn!("controller declined secure handshake (non-secure)");
                 } else {
                     bail!("invalid public key length from controller");
@@ -432,6 +447,7 @@ async fn serve_port_forward(
     identity: &Identity,
     mut stream: Stream,
 ) -> Result<()> {
+    // 1. 生成一次性随机 salt 与 challenge，发送给控制端用于双轮 SHA256 密码校验
     let salt = random_alnum(8);
     let challenge = random_alnum(6);
     let mut hash_msg = Message::new();
@@ -447,7 +463,7 @@ async fn serve_port_forward(
     );
 
     let mut forward_addr = format!("{}:{}", opts.forward_host, opts.forward_port);
-    // Keep long enough for the official client to show the password dialog and retry.
+    // 预留 5 分钟登录窗口，兼容官方 RustDesk 客户端弹窗输入/重试密码
     let mut deadline = Instant::now() + Duration::from_secs(5 * 60);
 
     loop {
@@ -490,9 +506,8 @@ async fn serve_port_forward(
                                 identity.id
                             );
                         }
-                        // Match `connection.rs`: empty → "Empty Password" (pops input box);
-                        // wrong → "Wrong Password" (pops re-input). Keep the stream open so
-                        // the official client can send another LoginRequest.
+                        // 2. 密码校验：空密码回 "Empty Password"、错密码回 "Wrong Password"，
+                        //    且保持连接不断开，方便官方客户端继续重发 LoginRequest
                         if opts.password.is_empty() {
                             send_login_error(&mut stream, "Empty Password").await?;
                             log::warn!("server.toml password is empty");
@@ -513,11 +528,8 @@ async fn serve_port_forward(
                             deadline = Instant::now() + Duration::from_secs(5 * 60);
                             continue;
                         }
-                        // Only TCP tunneling / port-forward carries a raw byte pipe.
-                        // Official clients default-enable port-forward mux and send
-                        // multiplex=true on the probe login; answer with
-                        // PeerInfo.features.port_forward_mux=false so they fall
-                        // back to the legacy raw pipe (see connect_and_login_mux).
+                        // 3. 仅接受 PortForward（TCP 隧道）登录，拒绝桌面/文件传输等其他会话类型；
+                        //    下方回复 PeerInfo.features.port_forward_mux=false 让官方客户端退回原始字节管道
                         let Some(login_request::Union::PortForward(mut pf)) = lr.union else {
                             log::warn!("rejected non-port-forward login; ask peer to use TCP tunneling");
                             send_login_error(
@@ -540,6 +552,7 @@ async fn serve_port_forward(
                         }
                         forward_addr = format!("{}:{}", pf.host, pf.port);
 
+                        // 4. 连接本机被转发服务（默认 127.0.0.1:22 sshd），超时 3 秒
                         let local = match timeout(3000, TcpStream::connect(&forward_addr)).await {
                             Ok(Ok(s)) => s,
                             Ok(Err(e)) => {
@@ -560,6 +573,7 @@ async fn serve_port_forward(
                             }
                         };
 
+                        // 5. 返回 PeerInfo 确认授权（显式关闭 port_forward_mux）
                         let mut pi = PeerInfo {
                             username: username(),
                             hostname: hostname(),
@@ -579,6 +593,7 @@ async fn serve_port_forward(
                         });
                         stream.send(&resp).await?;
 
+                        // 6. 切为原始字节透传模式，开始双向转发本机服务 ↔ 中继流
                         log::info!("authorized; raw forward ↔ {forward_addr}");
                         stream.set_raw();
                         let mut forward = Framed::new(local, BytesCodec::new());

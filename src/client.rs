@@ -54,22 +54,28 @@ pub(crate) struct ConnectOptions {
 pub(crate) async fn open_port_forward(opts: ConnectOptions) -> Result<String> {
     let _ = sodiumoxide::init();
 
+    // 绑定 127.0.0.1:0 让内核分配一个空闲临时端口，只允许本机连接
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     log::info!("listening on {:?}", addr);
 
+    // 将 accept → 建中继隧道 → 原始字节转发 放入后台异步任务，
+    // 让本函数立刻返回本地端口给前台 libssh2 发起连接
     tokio::spawn(async move {
+        // 本工具只服务单次交互式 SSH 会话，因此仅 accept 首个本地连接
         match listener.accept().await {
             Ok((forward, peer_addr)) => {
                 log::info!("new connection from {:?}", peer_addr);
                 let mut forward = Framed::new(forward, BytesCodec::new());
                 match connect_and_login(&opts, &mut forward).await {
+                    // 登录成功：进入双向原始字节转发，直到任意一端断开
                     Ok(Some(stream)) => {
                         if let Err(e) = run_forward(forward, stream).await {
                             log::warn!("port forward ended: {e}");
                         }
                         log::info!("connection from {:?} closed", peer_addr);
                     }
+                    // 登录完成前本地主动关闭连接
                     Ok(None) => log::warn!("port forward login aborted"),
                     Err(e) => log::error!("connect_and_login: {e}"),
                 }
@@ -87,7 +93,9 @@ async fn connect_and_login(
     opts: &ConnectOptions,
     forward: &mut Framed<TcpStream, BytesCodec>,
 ) -> Result<Option<Stream>> {
+    // 1. 经 hbbs/hbbr 打通到目标 Agent 的加密会话流
     let mut stream = connect_peer_stream(opts).await?;
+    // 缓存登录握手尚未完成时本地 libssh2 先行发来的字节（例如 SSH client banner）
     let mut buffer = Vec::new();
 
     let deadline = std::time::Instant::now() + Duration::from_millis(READ_TIMEOUT);
@@ -100,6 +108,7 @@ async fn connect_and_login(
             .as_millis()
             .max(1) as u64;
 
+        // 2. 同时等待远端登录协议帧 与 本地 SSH 早期字节
         tokio::select! {
             res = timeout(remain, stream.next()) => match res {
                 Err(_) => bail!("login read timeout"),
@@ -108,14 +117,17 @@ async fn connect_and_login(
                 Ok(Some(Ok(bytes))) => {
                     let msg = Message::parse_from_bytes(&bytes)?;
                     match msg.union {
+                        // 收到 Agent 下发的 salt/challenge 后计算密码摘要并发送 PortForward 登录请求
                         Some(message::Union::Hash(hash)) => {
                             send_login(&mut stream, opts, &hash).await?;
                         }
+                        // 登录成功返回 PeerInfo 后跳出循环；失败则直接报错
                         Some(message::Union::LoginResponse(lr)) => match lr.union {
                             Some(login_response::Union::Error(err)) => bail!(err),
                             Some(login_response::Union::PeerInfo(_)) => break,
                             _ => {}
                         },
+                        // 原样回显延迟探测包
                         Some(message::Union::TestDelay(t)) => {
                             let mut out = Message::new();
                             out.set_test_delay(t);
@@ -126,7 +138,7 @@ async fn connect_and_login(
                 }
             },
             res = forward.next() => {
-                // Buffer early SSH bytes while the peer login finishes (same as real client).
+                // 登录完成前先缓存本地 SSH 发来的字节；若本地提前断开则放弃本次连接
                 if let Some(Ok(bytes)) = res {
                     buffer.extend(bytes);
                 } else {
@@ -136,7 +148,9 @@ async fn connect_and_login(
         }
     }
 
+    // 3. 认证完成：关闭 RustDesk 帧头与外层加密，切换为原始字节透传模式（后续由 SSH 自身加密）
     stream.set_raw();
+    // 冲刷登录期间缓存的早期 SSH 字节
     if !buffer.is_empty() {
         stream.send_bytes(buffer.into()).await?;
     }
@@ -150,11 +164,12 @@ async fn connect_peer_stream(opts: &ConnectOptions) -> Result<Stream> {
         .await
         .with_context(|| format!("connect rendezvous {rendezvous}"))?;
 
+    // 若配置了 hbbs 公钥，则尝试建立信令层加密（老版本无密钥交换的 hbbs 也能兼容继续）
     if !opts.key.is_empty() {
-        // Best-effort; older hbbs without key exchange still works.
         let _ = secure_rendezvous(&mut socket, &opts.key).await;
     }
 
+    // 向 hbbs 发起 PORT_FORWARD 请求，强制走中继（force_relay=true），不做 P2P 打洞
     let mut punch = RendezvousMessage::new();
     punch.set_punch_hole_request(PunchHoleRequest {
         id: opts.peer_id.clone(),
@@ -172,6 +187,7 @@ async fn connect_peer_stream(opts: &ConnectOptions) -> Result<Stream> {
     let deadline = std::time::Instant::now() + Duration::from_secs(12);
     let mut got_punch = false;
 
+    // 等待 hbbs 转发对端的中继响应（RelayResponse）或打洞响应（PunchHoleResponse）
     loop {
         if got_punch {
             break;
@@ -187,6 +203,7 @@ async fn connect_peer_stream(opts: &ConnectOptions) -> Result<Stream> {
             continue;
         };
         match msg.union {
+            // 路径 1：收到 PunchHoleResponse，记录对端签名公钥与中继地址，跳出循环后再主动 request_relay
             Some(rendezvous_message::Union::PunchHoleResponse(ph)) => {
                 if ph.socket_addr.is_empty() {
                     if !ph.other_failure.is_empty() {
@@ -214,6 +231,7 @@ async fn connect_peer_stream(opts: &ConnectOptions) -> Result<Stream> {
                 }
                 got_punch = true;
             }
+            // 路径 2：被控端已直接创建中继并返回 RelayResponse（含 uuid），直接连 hbbr 并完成端到端握手
             Some(rendezvous_message::Union::RelayResponse(rr)) => {
                 if !rr.refuse_reason.is_empty() {
                     bail!(rr.refuse_reason);
@@ -234,6 +252,7 @@ async fn connect_peer_stream(opts: &ConnectOptions) -> Result<Stream> {
     if relay_server.is_empty() {
         bail!("no relay server from punch response; set relay_server");
     }
+    // 路径 1 后续：向 hbbs 主动发起中继会话请求，再连 hbbr 与对端完成安全握手
     let mut conn = request_relay(
         &opts.peer_id,
         &relay_server,
@@ -262,10 +281,11 @@ async fn request_relay(
         if !key.is_empty() {
             let _ = secure_rendezvous(&mut socket, key).await;
         }
+        // 生成本次中继会话唯一配对 uuid，hbbs 会将其转告给被控端
         let uuid = Uuid::new_v4().to_string();
         log::info!("#{i} request relay uuid={uuid} relay={relay_server}");
         let mut msg = RendezvousMessage::new();
-        // Match `Client::request_relay`: do not set conn_type on the hbbs request.
+        // 对齐官方 Client::request_relay：发给 hbbs 的请求不填 conn_type，conn_type 在连 hbbr 时再填
         msg.set_request_relay(RequestRelay {
             id: peer.to_owned(),
             uuid: uuid.clone(),
@@ -295,6 +315,7 @@ async fn create_relay(peer: &str, uuid: String, relay_server: &str, key: &str) -
     let mut conn = connect_tcp(&*relay, CONNECT_TIMEOUT)
         .await
         .with_context(|| format!("connect relay {relay}"))?;
+    // 携带相同 uuid 上报 hbbr，hbbr 据此将控制端与被控端两条 TCP 流桥接起来
     let mut msg = RendezvousMessage::new();
     msg.set_request_relay(RequestRelay {
         licence_key: key.to_owned(),
@@ -309,6 +330,7 @@ async fn create_relay(peer: &str, uuid: String, relay_server: &str, key: &str) -
 
 /// 按 Hash 的 salt/challenge 计算密码摘要，发送 PortForward 登录。
 async fn send_login(stream: &mut Stream, opts: &ConnectOptions, hash: &Hash) -> Result<()> {
+    // 两轮 SHA256：SHA256(SHA256(password || salt) || challenge)，避免明文密码在网络中传输
     let mut hasher = Sha256::new();
     hasher.update(opts.password.as_bytes());
     hasher.update(&hash.salt);
@@ -318,6 +340,7 @@ async fn send_login(stream: &mut Stream, opts: &ConnectOptions, hash: &Hash) -> 
     hasher2.update(&hash.challenge);
     let password = hasher2.finalize()[..].to_vec();
 
+    // 显式指定 PortForward 模式且 multiplex=false，走单连接原始字节管道
     let lr = LoginRequest {
         username: opts.peer_id.clone(),
         password: password.into(),
@@ -345,6 +368,7 @@ async fn send_login(stream: &mut Stream, opts: &ConnectOptions, hash: &Hash) -> 
 /// 本地 Framed TCP ↔ 对端 Stream 原始字节泵。
 async fn run_forward(mut forward: Framed<TcpStream, BytesCodec>, mut stream: Stream) -> Result<()> {
     loop {
+        // 同时监听两端可读事件，哪端有数据就原样搬运到另一端；任一端关闭或出错即退出
         tokio::select! {
             res = forward.next() => {
                 match res {
@@ -365,6 +389,7 @@ async fn run_forward(mut forward: Framed<TcpStream, BytesCodec>, mut stream: Str
 
 /// 读下一帧 RendezvousMessage；跳过途中的 KeyExchange。
 async fn next_rendezvous(conn: &mut Stream, ms: u64) -> Option<RendezvousMessage> {
+    // 最多读 2 帧：如果 hbbs 主动推送了未处理的 KeyExchange 帧，则跳过并读取下一帧业务信令
     for _ in 0..2 {
         if let Some(Ok(bytes)) = conn.next_timeout(ms).await {
             if let Ok(msg) = RendezvousMessage::parse_from_bytes(&bytes) {
@@ -394,10 +419,12 @@ async fn secure_rendezvous(conn: &mut Stream, key: &str) -> Result<()> {
                     if ex.keys.len() != 1 {
                         bail!("invalid key exchange");
                     }
+                    // 用 hbbs 长期 Ed25519 公钥验签其临时 Curve25519 公钥
                     let their_pk_b = sign::verify(&ex.keys[0], &rs_pk)
                         .map_err(|_| anyhow!("Signature mismatch in key exchange"))?;
                     let their_pk_b =
                         get_pk(&their_pk_b).context("Wrong their public length in key exchange")?;
+                    // 生成随机会话对称密钥并用 box_::seal 封装发回 hbbs
                     let (asymmetric_value, symmetric_value, box_key) =
                         create_symmetric_key_msg(their_pk_b);
                     let picked = tcp::kx_version_for(ex.version);
@@ -408,6 +435,7 @@ async fn secure_rendezvous(conn: &mut Stream, key: &str) -> Result<()> {
                         ..Default::default()
                     });
                     timeout(CONNECT_TIMEOUT, conn.send(&msg_out)).await??;
+                    // 作为密钥交换发起方（is_initiator=true）启用本条 TCP 流加密
                     conn.set_negotiated_key(
                         box_key,
                         true,
@@ -434,8 +462,9 @@ async fn secure_peer(
     key: &str,
     conn: &mut Stream,
 ) -> Result<()> {
+    // 1. 用 hbbs 公钥验签 hbbs 返回的 signed_id_pk，取得目标 Agent 的长期 Ed25519 公钥
     let rs_pk = get_rs_pk(if key.is_empty() {
-        // Public-server fallback key is unused for self-hosted; empty key → unsigned path.
+        // 自建服务未配 key 时不走官方公共公钥，直接退回非加密路径
         ""
     } else {
         key
@@ -450,10 +479,12 @@ async fn secure_peer(
             }
         }
     }
+    // 拿不到受信任的 Agent 公钥时，发送空消息回落到明文握手
     let Some(sign_pk) = sign_pk else {
         conn.send(&Message::new()).await?;
         return Ok(());
     };
+    // 2. 等待 Agent 发来 SignedId，用 Agent 长期公钥验签并提取其本次临时 Curve25519 公钥
     match timeout(READ_TIMEOUT, conn.next()).await? {
         Some(res) => {
             let bytes = res?;
@@ -461,6 +492,7 @@ async fn secure_peer(
                 if let Some(message::Union::SignedId(SignedId { id, .. })) = msg_in.union {
                     if let Ok((id, their_pk_b, _, kx_version)) = decode_id_pk_dtls(&id, &sign_pk) {
                         if id == peer_id {
+                            // 3. 生成会话对称密钥并密封回发给 Agent，随后双方开启端到端加密
                             let (asymmetric_value, symmetric_value, box_key) =
                                 create_symmetric_key_msg(their_pk_b);
                             let picked = tcp::kx_version_for(kx_version);
@@ -487,7 +519,7 @@ async fn secure_peer(
                     }
                 }
             }
-            // Fall back to non-secure.
+            // 验签失败或消息不匹配时发送空 PublicKey 回落到非加密模式
             let mut msg_out = Message::new();
             msg_out.set_public_key(PublicKey::new());
             conn.send(&msg_out).await?;

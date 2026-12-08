@@ -6,9 +6,9 @@ use anyhow::Context;
 use std::net::SocketAddr;
 use tokio::net::ToSocketAddrs;
 
+/// 判断字符串是否为 IPv6 地址形式（支持裸地址或 `[addr]:port` 写法）。
 #[inline]
 pub fn is_ipv6_str(id: &str) -> bool {
-    // Match hbb_common's regex intent: hex groups with `:`, optional `[addr]:port`.
     let bare = if let Some(inner) = id.strip_prefix('[') {
         match inner.find(']') {
             Some(end) => &inner[..end],
@@ -31,6 +31,7 @@ pub fn is_ipv6_str(id: &str) -> bool {
     }
 }
 
+/// 若 `host` 未显式携带端口，则自动补全默认端口 `port`（兼容 IPv6 方括号格式）。
 #[inline]
 pub fn check_port<T: std::string::ToString>(host: T, port: i32) -> String {
     let host = host.to_string();
@@ -46,7 +47,7 @@ pub fn check_port<T: std::string::ToString>(host: T, port: i32) -> String {
     host
 }
 
-/// TCP-only connect (no WS / WebRTC / SOCKS).
+/// 建立直连 TCP `Stream`（带连接超时）。
 pub async fn connect_tcp<T: ToSocketAddrs + std::fmt::Display>(
     target: T,
     ms_timeout: u64,
@@ -56,6 +57,7 @@ pub async fn connect_tcp<T: ToSocketAddrs + std::fmt::Display>(
     ))
 }
 
+/// DNS 解析目标地址并取首个可用 `SocketAddr`。
 async fn resolve_target(target: &str) -> ResultType<SocketAddr> {
     tokio::net::lookup_host(target)
         .await?
@@ -63,7 +65,7 @@ async fn resolve_target(target: &str) -> ResultType<SocketAddr> {
         .context(format!("Failed to look up host for {target}"))
 }
 
-/// Prefer an address that answers TCP; fall back to resolver order.
+/// 探测目标可达地址：优先选取 1s 内能连通 TCP 的 IPv4/IPv6 地址，否则回落 DNS 默认顺序。
 async fn test_target(target: &str) -> ResultType<SocketAddr> {
     if let Ok(Ok(s)) = timeout(1000, tokio::net::TcpStream::connect(target)).await {
         if let Ok(addr) = s.peer_addr() {
@@ -73,7 +75,7 @@ async fn test_target(target: &str) -> ResultType<SocketAddr> {
     resolve_target(target).await
 }
 
-/// Direct UDP only (no SOCKS). Returns peer `SocketAddr` instead of tokio-socks `TargetAddr`.
+/// 解析目标地址并按其地址族（IPv4/IPv6）绑定对应的本地直连 UDP Socket。
 #[inline]
 pub async fn new_udp_for(
     target: &str,
