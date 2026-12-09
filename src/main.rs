@@ -5,6 +5,7 @@ mod client;
 mod config;
 mod forward;
 mod hbb;
+mod pump;
 mod shell;
 mod ssh;
 
@@ -28,16 +29,24 @@ Usage:
     );
 }
 
-/// 解析参数 → `(配置路径, 是否 server)`。无参时默认 `client.toml`。
-fn parse_args() -> Result<(PathBuf, bool)> {
+/// 命令行子命令。
+enum Cmd {
+    /// 打印用法并正常退出。
+    Help,
+    /// 被控端 Agent，携带 `server.toml` 路径。
+    Server(PathBuf),
+    /// 控制端，携带 `client.toml` 路径。
+    Client(PathBuf),
+}
+
+/// 解析参数。无参时默认读取 `client.toml`。
+fn parse_args() -> Cmd {
     let mut args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        return Ok((PathBuf::from("client.toml"), false));
+        return Cmd::Client(PathBuf::from("client.toml"));
     }
     if matches!(args[0].as_str(), "help" | "-h" | "--help") {
-        print_usage();
-        // 以空错误消息通知 main 正常退出，不打印 Error 前缀
-        bail!("");
+        return Cmd::Help;
     }
     if args[0] == "server" {
         args.remove(0);
@@ -46,10 +55,10 @@ fn parse_args() -> Result<(PathBuf, bool)> {
             .first()
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("server.toml"));
-        return Ok((path, true));
+        return Cmd::Server(path);
     }
     // 其余情况将首个参数视为自定义客户端配置文件路径
-    Ok((PathBuf::from(args.remove(0)), false))
+    Cmd::Client(PathBuf::from(args.remove(0)))
 }
 
 /// 从 `server.toml` 加载 Agent 选项（含默认 state_dir=`.myssh_agent`）。
@@ -168,29 +177,30 @@ async fn main() -> Result<()> {
     // 默认日志级别 info，可通过环境变量 RUST_LOG=debug 覆盖
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
-    let (config_path, is_server) = match parse_args() {
-        Ok(v) => v,
-        // help 分支返回空错误，视为正常退出
-        Err(e) if e.to_string().is_empty() => return Ok(()),
-        Err(e) => return Err(e),
+    let config_path = match parse_args() {
+        Cmd::Help => {
+            print_usage();
+            return Ok(());
+        }
+        // 被控端分支：运行常驻 Agent，持续向 hbbs 注册并接受中继转发
+        Cmd::Server(path) => return agent::run_agent(load_server_opts(&path)?).await,
+        Cmd::Client(path) => path,
     };
 
-    // 被控端分支：运行常驻 Agent，持续向 hbbs 注册并接受中继转发
-    if is_server {
-        return agent::run_agent(load_server_opts(&config_path)?).await;
-    }
-
-    let cfg = Config::load(&config_path)?;
-    let rules = cfg.forward_rules()?;
+    let (cfg, rules) = Config::load(&config_path)?;
     warn_shared_target_access(&cfg);
 
     // 隧道身份参数在映射与 shell 之间共享，使 hbbs KX 探测结论只付出一次
     let tunnel = tunnel_opts(&cfg);
-    // 有映射规则时先探测一次（最多 1.5s 窗口）：之后所有隧道都不必再等这个窗口，
-    // 并发建连时也不会各自探测。纯 shell 只有一条连接，交给它自己探测即可。
+    // 有映射规则时后台预热一次 KX 探测（最多 1.5s 窗口）：结论写进共享的 OnceCell，
+    // 之后所有隧道都不必再等这个窗口，并发建连时也不会各自探测。
+    // 放到后台与端口绑定并行，避免启动白白多等一个探测窗口。
     // 探测失败不致命，由首条隧道补探。
     if cfg.mode == "peer" && !rules.is_empty() {
-        client::probe_kx(&tunnel).await;
+        let probe_tunnel = tunnel.clone();
+        tokio::spawn(async move {
+            client::probe_kx(&probe_tunnel).await;
+        });
     }
 
     // 连接器：peer 经 hbbs/hbbr，direct 直连（等价普通本地端口转发）

@@ -135,14 +135,16 @@ fn default_forward_timeout() -> u64 {
 }
 
 impl Config {
-    /// 读取并校验 `client.toml`。
-    pub fn load(path: &Path) -> Result<Self> {
+    /// 读取并校验 `client.toml`，同时返回已解析好的映射规则（避免重复 DNS 解析）。
+    pub fn load(path: &Path) -> Result<(Self, Vec<ForwardRule>)> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("read config {}", path.display()))?;
         let cfg: Self = toml::from_str(&text)
             .with_context(|| format!("parse config {}", path.display()))?;
-        cfg.validate()?;
-        Ok(cfg)
+        // 只解析一次规则，校验与后续绑定复用同一份结果
+        let rules = cfg.forward_rules()?;
+        cfg.validate_with(&rules)?;
+        Ok((cfg, rules))
     }
 
     /// 解析并校验 `[[forward]]` 为可用规则列表。
@@ -176,7 +178,14 @@ impl Config {
     }
 
     /// 校验 mode / 必填字段 / 映射规则。
+    #[cfg_attr(not(test), allow(dead_code))]
     fn validate(&self) -> Result<()> {
+        let rules = self.forward_rules()?;
+        self.validate_with(&rules)
+    }
+
+    /// 用已解析好的映射规则做字段校验（规则本身已由 [`Self::forward_rules`] 校验）。
+    fn validate_with(&self, rules: &[ForwardRule]) -> Result<()> {
         match self.mode.as_str() {
             "peer" => {
                 if self.peer_id.is_empty() || self.id_server.is_empty() {
@@ -190,8 +199,6 @@ impl Config {
             }
             other => bail!("unknown mode `{other}` (use peer|direct)"),
         }
-        // 映射规则自身必须合法（即使本进程不启用也要尽早暴露配置错误）
-        let rules = self.forward_rules()?;
         if self.forward_concurrency == 0 {
             bail!("forward_concurrency must be >= 1");
         }

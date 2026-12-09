@@ -19,7 +19,7 @@ futures = "0.3"
 libc = "0.2"
 log = "0.4"
 # Same source as rustdesk hbb_common — RegisterPk uuid must match prior hbbs binding.
-machine-uid = { git = "https://github.com/rustdesk-org/machine-uid" }
+machine-uid = { git = "https://github.com/rustdesk-org/machine-uid", rev = "381ff579c1dc3a6c54db9dfec47c44bcb0246542" }
 protobuf = { version = "3.7", features = ["with-bytes"] }
 rand = "0.8"
 rd_net = { path = "hbb/rd_net" }

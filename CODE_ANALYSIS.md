@@ -374,3 +374,238 @@ pub fn set_raw(&mut self) {
 | **UUID 与机器绑定** | Agent 注册 `RegisterPk` 使用 `machine_uid::get()`，保证与同主机上曾运行过的 RustDesk 保持 `id ↔ uuid` 一致；若更换机器复用同一 `id`，`hbbs` 会返回 `UUID_MISMATCH`。 | `src/hbb/util.rs:24-33`, `src/agent.rs:668-699` |
 | **跨平台 EAGAIN 处理** | 非阻塞 `libssh2` 读写与 `select` 同时识别 `WouldBlock`、`TimedOut`、`Interrupted` 及原始 errno `11`（Linux）和 `35`（macOS）。 | `src/ssh.rs:26-31` |
 | **终端状态安全恢复** | `RawMode` 通过 `Drop` 恢复 `termios` 与 `fcntl` flags；非 TTY（如管道输入）下自动降级为 no-op。 | `src/shell.rs:87-138` |
+
+---
+
+## 8. 代码优化评审（可执行清单）
+
+> 评审基线：全部源码约 2850 行；`cargo clippy --all-targets` 无 error、5 条 warning；`cargo test` 25 个单测（`myssh` 13 + `rd_net` 12）全部通过。
+> 下列条目按「影响面」排序，P0 = 数据丢失 / 安全 / 卡死，P1 = 稳定性与首连体验，P2 = 可维护性与功耗，P3 = 工程规范。
+
+### 8.1 P0：正确性与安全
+
+#### (1) Agent 侧 `run_forward` 未处理半关闭，与客户端实现不对称
+
+```626:647:src/agent.rs
+async fn run_forward(
+    forward: &mut Framed<TcpStream, BytesCodec>,
+    stream: &mut Stream,
+) -> Result<()> {
+    loop {
+        tokio::select! {
+            res = forward.next() => {
+                match res {
+                    Some(Ok(bytes)) => stream.send_bytes(bytes.into()).await?,
+                    _ => break,
+                }
+            }
+            res = stream.next() => {
+                match res {
+                    Some(Ok(bytes)) => forward.send(bytes.freeze()).await?,
+                    _ => break,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+```
+
+`client::run_forward`（`src/client.rs:511-570`）已经用 `local_open` / `remote_open` 双标志做了「单向 EOF 不拆整条桥」的处理，而 Agent 侧仍是最朴素的版本：任一方向读到 EOF/错误即 `break` 并 drop 两条流。
+
+后果：客户端 `shutdown(SHUT_WR)`（HTTP 式「发完请求等响应」）后 Agent 立即拆桥，**反方向响应字节全部丢失**——正是客户端注释里记录的「实测 174B → 0B」缺陷，只是换到了 Agent 侧。此外也无字节统计、无读错误/写失败区分。
+
+**建议**：新增 `src/pump.rs`，把双标志 + `shutdown()` 传播的转发逻辑抽成一份公共实现，`client` 与 `agent` 共用；`client::run_forward` 顺带提供 `ForwardStats`，Agent 侧也能记录流量。
+
+#### (2) Agent 密码校验无失败次数限制，且失败会重置 5 分钟窗口
+
+```509:531:src/agent.rs
+                        if lr.password.is_empty() {
+                            ...
+                            deadline = Instant::now() + Duration::from_secs(5 * 60);
+                            continue;
+                        }
+                        if !verify_password(&opts.password, &salt, &challenge, &lr.password) {
+                            ...
+                            send_login_error(&mut stream, "Wrong Password").await?;
+                            deadline = Instant::now() + Duration::from_secs(5 * 60);
+                            continue;
+                        }
+```
+
+`deadline` 在每次失败后都被重置，等价于**永久登录窗口**。持握手连接的攻击者可以对 `server.toml` 的密码做无限次在线爆破；而该密码在 peer 模式下等价于「Agent 可达的任意 host:port」的通行证（见 `main.rs:156-162` 的 `warn_shared_target_access` 警告）。
+
+**建议**：加入失败计数与指数退避（如 5 次后 1s/2s/4s…，达到 20 次直接断开），并且**不要**在失败路径重置 `deadline`；「为官方客户端保留重输密码机会」的需求可用「每连接最多 N 次」而非「无限延长」来满足。
+
+#### (3) `ssh.rs` 建连与握手全程无超时，可能永久挂死
+
+```12:26:src/ssh.rs
+pub fn connect_session(addr: &str, username: &str, password: &str) -> Result<Session> {
+    let tcp = TcpStream::connect(addr).with_context(|| format!("tcp {addr}"))?;
+    tcp.set_nodelay(true)?;
+    let mut sess = Session::new()?;
+    sess.set_tcp_stream(tcp);
+    sess.handshake()?;
+    sess.userauth_password(username, password)?;
+```
+
+`TcpStream::connect` 无超时；`handshake()` / `userauth_password()` 也未调 `Session::set_timeout`。当对端「TCP 已 accept 但永不下发 banner」（隧道半通、hbbr 桥接异常都属此类）时，`spawn_blocking` 线程会永久阻塞，进程既不报错也不恢复。
+
+**建议**：
+- 用 `TcpStream::connect_timeout()`（或 `to_socket_addrs` 后逐个 `connect_timeout`）包住建连；
+- 握手 + 认证阶段 `sess.set_timeout(15_000)`，认证成功后再 `set_timeout(0)` 复原——这样既避免 macOS 上短 `SO_RCVTIMEO` 干扰交互式会话（见 `ssh.rs:13-15` 注释），又能让握手阶段有限可退。
+
+### 8.2 P1：稳定性与首连体验
+
+#### (4) `connect_and_login` 的早到字节缓存无上限
+
+```140:191:src/client.rs
+    let mut buffer = Vec::new();
+    ...
+            res = forward.next(), if !local_eof => {
+                if let Some(Ok(bytes)) = res {
+                    buffer.extend(bytes);
+                } else {
+                    local_eof = true;
+                }
+            }
+```
+
+登录窗口最长 18s（Agent 侧甚至 5 分钟），期间本地客户端可持续灌数据，`buffer` 无上限增长。默认只监听 `127.0.0.1` 风险有限，但 `forward_only` 若配置 `bind = "0.0.0.0"` 就是可远程触发的 OOM 点。
+
+**建议**：设上限（建议 64KB～256KB，与 `MAX_PREALLOCATED_PAYLOAD_LEN` 同量级），超限 `bail!("early data too large")` 并记录日志。
+
+#### (5) `request_relay` 的重试可能累计空等 54s+，且缺少总 deadline
+
+`client.rs:400` 的 `next_rendezvous(&mut socket, CONNECT_TIMEOUT)`（18s）× 3 次重试，最坏 54s+。这段发生在 `connect_and_login` 的 `login_timeout` 计时**之前**，而纯 shell 路径（`open_port_forward`）没有外层 timeout 兜底，用户会看到长时间无输出的卡顿。
+
+**建议**：等待 relay 响应用 3～5s 级短超时；给整个 `request_relay` 叠加一个总 deadline（如 15s），耗尽即返回 `last_err`。
+
+#### (6) `next_rendezvous` 把「连接断开」误报成「超时」
+
+```573:590:src/client.rs
+async fn next_rendezvous(conn: &mut Stream, ms: u64) -> Option<RendezvousMessage> {
+    for _ in 0..2 {
+        if let Some(Ok(bytes)) = conn.next_timeout(ms).await {
+```
+
+`Some(Err(e))`（真实断开）与 `None`（超时）被折叠成同一返回值，调用方 `else { continue }` 会一路转到 12s deadline 才报 `punch/relay timeout`，掩盖真实原因。
+
+**建议**：返回 `Result<Option<RendezvousMessage>>`，把 IO 错误直接上抛；顺带把「跳过 KeyExchange」的帧数上限由固定 2 帧改为可配置或循环读取剩余时间。
+
+#### (7) Agent 启动瞬间会连发两次 `RegisterPk`
+
+```209:225:src/agent.rs
+            _ = timer.tick() => {
+                let expired = last_register_resp
+                    .map(|x| x.elapsed().as_millis() as i64 >= REG_INTERVAL)
+                    .unwrap_or(true);
+```
+
+`tokio::time::interval` 的**首个 tick 立即就绪**，此时 `last_register_resp == None` → `expired == true` → 紧接着又发一次 `RegisterPk`。hbbs 侧有 `TOO_FREQUENT` 限频保护，容易被判频繁注册。
+
+**建议**：`last_register_resp` 初始化为 `Some(Instant::now())`，或在进入 `select!` 前先 `timer.tick().await` 消耗掉首帧。
+
+#### (8) `connect_and_login` 返回的 `Option` 永远为 `Some`（死分支）
+
+```198:203:src/client.rs
+    if !buffer.is_empty() {
+        stream.send_bytes(buffer.into()).await?;
+    }
+    Ok(Some(stream))
+```
+
+函数内无任何 `Ok(None)` 路径，导致 `open_port_forward` 的 `Ok(None) => log::warn!("port forward login aborted")`（`client.rs:112`）与 `serve_one` 的 `None => Ok(ForwardStats::default())`（`forward.rs:200`）均不可达。
+
+**建议**：签名收敛为 `Result<Stream>`，同步删除上述 3 处分支；若确实需要「本地先断开」的信号，应显式返回独立枚举而非 `Option`。
+
+#### (9) `secure_rendezvous` 会吞掉非 `KeyExchange` 的首帧
+
+```601:642:src/client.rs
+    let first = match timeout(KX_PROBE_TIMEOUT, conn.next()).await { ... };
+    if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&first) {
+        if let Some(rendezvous_message::Union::KeyExchange(ex)) = msg_in.union {
+```
+
+若 hbbs 首帧不是 `KeyExchange`，该帧被丢弃后函数返回 `Ok(false)`。当前协议下风险低（hbbs 不会主动先发业务帧），但把已读帧回传给调用方（`Result<(bool, Option<Bytes>)>`）更稳妥，也便于未来兼容。
+
+### 8.3 P2：性能与可维护性
+
+| 位置 | 现状 | 建议 |
+| :--- | :--- | :--- |
+| `src/main.rs:193` | `client::probe_kx(&tunnel).await` 在 `bind_all` **之前**串行执行，启动最多多等 1.5s + 一次 DNS | 改为 `tokio::spawn` 预热，与端口绑定并行；结论写入 `OnceCell` 本身即是并发安全的 |
+| `src/shell.rs:70` | `stdin_ready(5)` → 空闲时 200 次/秒唤醒，笔记本上明显耗电 | 提到 20～50ms：`select` 一旦可读立刻返回，**按键延迟不受影响**，只是降低空闲唤醒 |
+| `src/shell.rs` 全文 | 无 `SIGWINCH` 处理，窗口缩放后远端 `cols/rows` 不更新 | 申请 PTY 后注册 `SIGWINCH`，`ioctl(TIOCGWINSZ)` 重新取值并 `channel.request_pty()` 或发 `window-change`，`vim`/`top` 才正常 |
+| `src/forward.rs:190` | 本地 accept 得到的 socket 未 `set_nodelay(true)`（`serve_direct` 只给远端设了） | `Framed::new(sock, ...)` 前补 `let _ = sock.set_nodelay(true);`，交互首包更快 |
+| `src/main.rs:184` + `src/config.rs:194` | `forward_rules()` 被解析两次（`validate()` 内一次、`main` 内一次），每次都做 `to_socket_addrs` | `validate()` 返回 `Vec<ForwardRule>` 或把结果缓存进 `Config`，避免重复 DNS |
+| `src/forward.rs:98-109` | `select!` 中「all forward listeners ended」分支几乎不可达（`accept_loop` 是无限循环），仅 panic 时触发 | 简化为直接 `tokio::signal::ctrl_c().await`；若想感知任务异常，改 `futures::future::select_all(handles)` 取首个结束者 |
+| `hbb/rd_net/src/socket_client.rs:69-78` | `new_udp_for` 每次先做 1s TCP 探测再断开，仅为判断地址族 | 直接 `lookup_host` 取首个地址后按 `is_ipv4()` 选绑定地址，省掉一次额外连接 |
+| `hbb/rd_net/src/bytes_codec.rs` raw 模式 | raw 下 `split_to(len)` 后 `Encrypt` 已关闭，仍有一次缓冲拷贝 | 属可接受开销；若压测出现瓶颈，可让 raw 分支直接换用 `tokio_util::codec::BytesCodec` |
+
+### 8.4 P3：工程规范
+
+1. **`machine-uid` 使用 git 分支依赖**（`Cargo.toml:22`）：构建不可复现、离线环境易失败。建议固定 `rev = "..."` 或 vendor 到仓库内。
+2. **clippy 5 条 warning（机械修复）**：
+   - `hbb/rd_net/src/bytes_codec.rs:26` 缺 `impl Default for BytesCodec`；
+   - `hbb/rd_net/src/tcp.rs:166` `if let Ok(res) = ... { res } else { None }` → `timeout(...).await.unwrap_or_default()`；
+   - `hbb/rd_net/src/tcp.rs:284` `Error::new(ErrorKind::Other, ..)` → `std::io::Error::other(..)`；
+   - `src/agent.rs:743-744` 对 `sk.0` / `pk.0` 的多余 `&`（`needless_borrows_for_generic_args`）。
+3. **`main.rs:40` 用 `bail!("")` 表达 help 正常退出**，再由 `main` 判断空消息。建议引入 `enum Cmd { Help, Server(PathBuf), Client(PathBuf) }`，`parse_args` 直接返回它，消除"用错误表示成功"的隐式约定。
+4. **`src/agent.rs:465` 的 `forward_addr` 初值必定被第 553 行覆盖**，可去掉初值改用 `Option`/直接在内层构造；`deadline` 相关比较建议改用 `Duration` 直接比（`last_register_sent.elapsed() >= Duration::from_secs(3)`），避免 `as_millis() as i64` 的强转与溢出型比较。
+5. **`generate_id` / `random_alnum` 用 `% 62` 取模**（`src/agent.rs:754, 773`）存在轻微模偏。改用 `rand::Rng::gen_range(0..len)` 更规范（不影响安全性，但避免 reviewer 反复质疑）。
+6. **`hbb/rd_net/src/tcp.rs:95-113` 的 `FramedStream::new`** 只在全部候选地址失败后 `bail!`，`ResultType<Self>` 里未保留各候选错误；排障时难以看出是 DNS 失败还是全部超时。建议收集 `Vec<String>` 后一并写入错误消息。
+
+### 8.5 建议实施顺序
+
+| 优先级 | 条目 | 理由 |
+| :--- | :--- | :--- |
+| P0 | (1) Agent 半关闭、(2) 爆破防护、(3) SSH 超时 | 数据丢失 / 安全 / 进程卡死 |
+| P1 | (4) buffer 上限、(5) relay 超时收敛、(7) 重复注册 | 稳定性与首次连接成功率 |
+| P2 | (6)(8)(9) 与 8.3 表 | 可维护性、功耗、延迟 |
+| P3 | 8.4 全部 | 构建可复现与整洁度 |
+
+> 统一转发实现（条目 1）会同时消除 `client.rs` 与 `agent.rs` 的重复代码，建议作为该批次的第一项落地，其余修复可在其上叠加。
+
+---
+
+## 9. 实际修复记录
+
+### 9.1 已完成
+
+| 条目 | 修复方式 | 涉及文件 |
+| :--- | :--- | :--- |
+| (1) Agent 半关闭丢数据 | 新增 `src/pump.rs`，`client` 与 `agent` 共用同一份双标志转发实现；Agent 侧同时获得流量统计日志 | `src/pump.rs`（新增）、`src/client.rs`、`src/agent.rs`、`src/forward.rs` |
+| (2) 密码在线爆破 | 登录窗口固定为 `LOGIN_WINDOW`（不再随失败重置）；失败计数上限 `MAX_LOGIN_FAILURES = 5`；每次失败指数退避 1/2/4/8s | `src/agent.rs` |
+| (3) SSH 建连无超时 | 新增 `connect_tcp_with_timeout()`（10s，逐地址尝试并汇总失败原因）；握手/认证阶段 `set_timeout(15s)`，认证后 `set_timeout(0)` 复原 | `src/ssh.rs` |
+| (4) 早到字节无上限 | 新增 `MAX_EARLY_DATA = 256KB`，超限直接失败 | `src/client.rs` |
+| (5) relay 重试累计 54s+ | 单次响应窗口 `RELAY_RESPONSE_TIMEOUT = 5s`，整体 `RELAY_TOTAL_TIMEOUT = 15s` 兜底 | `src/client.rs` |
+| (6) 断开被误报为超时 | `next_rendezvous` 改为返回 `Result<Option<_>>`，IO 错误上抛 | `src/client.rs` |
+| (7) 启动连发两次 `RegisterPk` | 消费 `interval` 首个 tick，并按「距上次发送」判断保活周期 | `src/agent.rs` |
+| (8) `Option` 死分支 | `connect_and_login` 收敛为 `Result<Stream>`，删除 3 处不可达分支 | `src/client.rs`、`src/forward.rs` |
+| (9) 吞掉非 KeyExchange 首帧 | `secure_rendezvous` 返回 `(bool, Option<Bytes>)`，残留帧经 `pending` 交给 `next_rendezvous` 优先消费 | `src/client.rs` |
+| P2 probe_kx 串行 | 改为 `tokio::spawn` 后台预热，与端口绑定并行 | `src/main.rs` |
+| P2 5ms 空转 | 自适应轮询：活动时 1ms，空闲逐级放大到 15ms | `src/shell.rs` |
+| P2 无 SIGWINCH | 注册 `SIGWINCH`，缩放时 `request_pty_size` 同步远端 PTY | `src/shell.rs` |
+| P2 socket 未 nodelay | peer 模式本地 socket、direct 模式本地 socket、agent 侧到 sshd 的连接都开启 `TCP_NODELAY` | `src/forward.rs`、`src/agent.rs` |
+| P2 配置解析两遍 | `Config::load` 返回 `(Config, Vec<ForwardRule>)`，校验改为 `validate_with(&rules)` | `src/config.rs`、`src/main.rs` |
+| P2 不可达 select 分支 | 改用 `JoinSet`，任一监听任务退出即整体停止 | `src/forward.rs` |
+| P3 git 依赖未固定 | `machine-uid` 固定到 `rev = 381ff57` | `Cargo.toml` |
+| P3 clippy 5 条告警 | 全部修复（`Default`、`unwrap_or_default`、`Error::other`、多余借用、未用 import） | 多处 |
+| P3 `bail!("")` 表成功 | 引入 `enum Cmd { Help, Server, Client }` | `src/main.rs` |
+| P3 死初值 / i64 强转 | 去掉 `forward_addr` 初始值；`Duration` 直接比较 | `src/agent.rs` |
+| P3 `% 62` 模偏 | 改用 `Rng::gen_range`（拒绝采样） | `src/agent.rs` |
+| P3 建连错误无细节 | `FramedStream::new` 汇总各候选地址的失败原因 | `hbb/rd_net/src/tcp.rs` |
+
+### 9.2 刻意未改
+
+| 条目 | 原因 |
+| :--- | :--- |
+| `socket_client::new_udp_for` 的 1s TCP 探测 | 该探测用于在 AAAA/A 多记录中挑选**真正可达**的地址族。本机 IPv6 不通时会直接采用 DNS 首条地址，导致 UDP 注册静默失败。已补注释说明取舍。 |
+| `bytes_codec` raw 模式的一次拷贝 | 属可接受开销，且改动会牵涉 `Encrypt` 生命周期；如需优化应单独压测评估。 |
+
+### 9.3 验证结果
+
+- `cargo clippy --all-targets`：**0 warning**（修复前 5 条）。
+- `cargo test`：**16 passed**（`myssh`，含新增 3 个 pump 测试）+ **12 passed**（`rd_net`）。
+- 新增回归测试 `pump::tests::half_close_keeps_reverse_direction_alive`：模拟「客户端发完请求即 `shutdown(SHUT_WR)`」，断言反向响应完整返回。已做反向验证——把转发逻辑改回「单向 EOF 即拆桥」后该测试失败（响应长度为 0），确认它能真正锁住这个历史缺陷。
+- `cargo build --release` 在沙箱内因 `libsodium-sys` 需写工作区外临时目录而失败，属环境限制；`cargo build`（debug）正常。

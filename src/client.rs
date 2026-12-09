@@ -21,7 +21,7 @@ use crate::hbb::rendezvous_proto::{
 };
 use crate::hbb::util::{hostname, timeout};
 use bytes::Bytes;
-use futures::{SinkExt, StreamExt};
+use futures::StreamExt;
 use protobuf::Message as _;
 use rd_net::{
     socket_client::{check_port, connect_tcp},
@@ -101,15 +101,13 @@ pub(crate) async fn open_port_forward(tunnel: TunnelOpts, target: Target) -> Res
                 log::info!("new connection from {:?}", peer_addr);
                 let mut forward = Framed::new(forward, BytesCodec::new());
                 match connect_and_login(&tunnel, &target, READ_TIMEOUT, &mut forward).await {
-                    // 登录成功：进入双向原始字节转发，直到任意一端断开
-                    Ok(Some(stream)) => {
+                    // 登录成功：进入双向原始字节转发，直到两端都结束
+                    Ok(stream) => {
                         if let Err(e) = run_forward(forward, stream).await {
                             log::warn!("port forward ended: {e}");
                         }
                         log::info!("connection from {:?} closed", peer_addr);
                     }
-                    // 登录完成前本地主动关闭连接
-                    Ok(None) => log::warn!("port forward login aborted"),
                     Err(e) => log::error!("connect_and_login: {e}"),
                 }
             }
@@ -120,15 +118,21 @@ pub(crate) async fn open_port_forward(tunnel: TunnelOpts, target: Target) -> Res
     Ok(format!("127.0.0.1:{}", addr.port()))
 }
 
+/// 登录期间允许缓存的最大早期字节数（SSH banner / HTTP 请求头通常只有几百字节）。
+///
+/// `forward_only` 模式可以监听 `0.0.0.0`，若不设上限，登录窗口内持续灌数据即可耗尽内存。
+const MAX_EARLY_DATA: usize = 256 * 1024;
+
 /// 建中继会话 → 等 Hash → 发 LoginRequest(PortForward) → PeerInfo 后 set_raw。
 /// 登录期间缓存本地早到字节（SSH banner / 普通 TCP 首包），登录成功再冲刷。
+///
 /// `login_timeout_ms` 覆盖从开始建隧道到登录成功的总时长。
 pub(crate) async fn connect_and_login(
     tunnel: &TunnelOpts,
     target: &Target,
     login_timeout_ms: u64,
     forward: &mut Framed<TcpStream, BytesCodec>,
-) -> Result<Option<Stream>> {
+) -> Result<Stream> {
     // 1. 经 hbbs/hbbr 打通到目标 Agent 的加密会话流
     let t0 = std::time::Instant::now();
     let mut stream = connect_peer_stream(tunnel).await?;
@@ -185,10 +189,18 @@ pub(crate) async fn connect_and_login(
                 // 登录完成前先缓存本地先行发来的字节；本地 EOF（含半关闭）时
                 // 只停止监听本地方向，登录流程继续 —— 客户端可能已发完请求、
                 // 正等待响应（HTTP 的 shutdown(SHUT_WR) 就是这种用法）。
-                if let Some(Ok(bytes)) = res {
-                    buffer.extend(bytes);
-                } else {
-                    local_eof = true;
+                match res {
+                    Some(Ok(bytes)) => {
+                        if buffer.len() + bytes.len() > MAX_EARLY_DATA {
+                            bail!("early data exceeds {MAX_EARLY_DATA}B during login");
+                        }
+                        buffer.extend(bytes);
+                    }
+                    Some(Err(e)) => {
+                        log::debug!("local read ended during login: {e}");
+                        local_eof = true;
+                    }
+                    None => local_eof = true,
                 }
             }
         }
@@ -200,7 +212,7 @@ pub(crate) async fn connect_and_login(
     if !buffer.is_empty() {
         stream.send_bytes(buffer.into()).await?;
     }
-    Ok(Some(stream))
+    Ok(stream)
 }
 
 /// 启动预热：单独建一次到 hbbs 的连接，把「是否支持信令加密」的结论写进 `tunnel.kx_enabled`。
@@ -232,7 +244,9 @@ async fn probe_kx_once(tunnel: &TunnelOpts) -> Result<bool> {
     let mut socket = connect_tcp(&*rendezvous, CONNECT_TIMEOUT)
         .await
         .with_context(|| format!("kx probe connect {rendezvous}"))?;
-    secure_rendezvous(&mut socket, &tunnel.key).await
+    // 探测连接只关心「是否支持 KX」，回传的残留帧随连接一起丢弃
+    let (supported, _pending) = secure_rendezvous(&mut socket, &tunnel.key).await?;
+    Ok(supported)
 }
 
 /// 连 hbbs（可选密钥交换）→ PunchHoleRequest(force_relay) → 拿到中继后 secure_peer。
@@ -250,15 +264,19 @@ async fn connect_peer_stream(tunnel: &TunnelOpts) -> Result<Stream> {
     // 若配置了 hbbs 公钥，则尝试建立信令层加密（老版本无密钥交换的 hbbs 也能兼容继续）。
     // 启动时已预热探测过，这里通常是确定的：支持则协商（hbbs 会立即下发 KeyExchange），
     // 不支持则直接走明文 —— 不再让每条隧道空等探测窗口。
+    // 若协商时提前读到非 KeyExchange 帧，会存进 `pending` 交由后续信令读取消费。
+    let mut pending: Option<Bytes> = None;
     if !tunnel.key.is_empty() {
         match tunnel.kx_enabled.get() {
             Some(true) => {
-                secure_rendezvous(&mut socket, &tunnel.key).await?;
+                let (_, rest) = secure_rendezvous(&mut socket, &tunnel.key).await?;
+                pending = rest;
             }
             Some(false) => {}
             // 启动探测未成功（例如当时网络抖动）：在本条连接上补探一次并缓存结论
             None => {
-                let supported = secure_rendezvous(&mut socket, &tunnel.key).await?;
+                let (supported, rest) = secure_rendezvous(&mut socket, &tunnel.key).await?;
+                pending = rest;
                 let _ = tunnel.kx_enabled.set(supported);
             }
         }
@@ -294,8 +312,12 @@ async fn connect_peer_stream(tunnel: &TunnelOpts) -> Result<Stream> {
             .saturating_duration_since(std::time::Instant::now())
             .as_millis()
             .max(1) as u64;
-        let Some(msg) = next_rendezvous(&mut socket, remain).await else {
-            continue;
+        let msg = match next_rendezvous(&mut socket, &mut pending, remain).await {
+            Ok(Some(msg)) => msg,
+            // 本次窗口内没读到业务帧，回到循环继续等（外层 deadline 兜底）
+            Ok(None) => continue,
+            // 连接已断开或帧格式非法：立即失败，别等到 deadline 才报超时
+            Err(e) => return Err(e.context("waiting for punch/relay response")),
         };
         match msg.union {
             // 路径 1：收到 PunchHoleResponse，记录对端签名公钥与中继地址，跳出循环后再主动 request_relay
@@ -365,6 +387,11 @@ async fn connect_peer_stream(tunnel: &TunnelOpts) -> Result<Stream> {
     Ok(conn)
 }
 
+/// 单次 relay 请求等待 hbbs 响应的窗口（远小于 `CONNECT_TIMEOUT`：失败要尽快重试）。
+const RELAY_RESPONSE_TIMEOUT: u64 = 5_000;
+/// 整个 `request_relay`（含 3 次重试与上 hbbr）的总时限。
+const RELAY_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// 向 hbbs 请求中继（最多 3 次），成功后 `create_relay` 上 hbbr。
 async fn request_relay(
     peer: &str,
@@ -375,13 +402,25 @@ async fn request_relay(
     kx_enabled: &std::sync::Arc<tokio::sync::OnceCell<bool>>,
 ) -> Result<Stream> {
     let mut last_err = anyhow!("relay request failed");
+    let deadline = std::time::Instant::now() + RELAY_TOTAL_TIMEOUT;
     for i in 1..=3 {
-        let mut socket = connect_tcp(rendezvous_server, CONNECT_TIMEOUT)
+        let remain = deadline.saturating_duration_since(std::time::Instant::now());
+        if remain.is_zero() {
+            // 总时限耗尽：带着最后一次错误返回，避免继续空等
+            return Err(last_err.context("relay request gave up after total timeout"));
+        }
+        let mut socket = connect_tcp(rendezvous_server, remain.as_millis().max(1) as u64)
             .await
             .with_context(|| "connect rendezvous for relay")?;
-        // 复用首条连接的探测结论，避免每次都空等探测窗口
+        // 复用首条连接的探测结论，避免每次都空等探测窗口。
+        // 这里与首连一样容忍失败：relay 请求本身在明文下也能工作，
+        // KX 协商失败不应直接放弃整个重试。
+        let mut pending: Option<Bytes> = None;
         if !key.is_empty() && kx_enabled.get().copied().unwrap_or(false) {
-            let _ = secure_rendezvous(&mut socket, key).await;
+            match secure_rendezvous(&mut socket, key).await {
+                Ok((_, rest)) => pending = rest,
+                Err(e) => log::debug!("secure rendezvous on relay conn failed: {e:#}"),
+            }
         }
         // 生成本次中继会话唯一配对 uuid，hbbs 会将其转告给被控端
         let uuid = Uuid::new_v4().to_string();
@@ -397,16 +436,22 @@ async fn request_relay(
             ..Default::default()
         });
         socket.send(&msg).await?;
-        if let Some(msg_in) = next_rendezvous(&mut socket, CONNECT_TIMEOUT).await {
-            if let Some(rendezvous_message::Union::RelayResponse(rs)) = msg_in.union {
-                if !rs.refuse_reason.is_empty() {
-                    last_err = anyhow!(rs.refuse_reason);
-                    continue;
+        // 短窗口等待 relay 响应：hbbs 一旦接受会立刻回 RelayResponse
+        let wait_ms = remain.min(Duration::from_millis(RELAY_RESPONSE_TIMEOUT));
+        match next_rendezvous(&mut socket, &mut pending, wait_ms.as_millis().max(1) as u64).await {
+            Ok(Some(msg_in)) => {
+                if let Some(rendezvous_message::Union::RelayResponse(rs)) = msg_in.union {
+                    if !rs.refuse_reason.is_empty() {
+                        last_err = anyhow!(rs.refuse_reason);
+                        continue;
+                    }
+                    return create_relay(peer, uuid, relay_server, key).await;
                 }
-                return create_relay(peer, uuid, relay_server, key).await;
+                last_err = anyhow!("unexpected rendezvous reply while waiting for relay");
             }
+            Ok(None) => last_err = anyhow!("relay response timeout"),
+            Err(e) => last_err = e.context("relay response read"),
         }
-        last_err = anyhow!("relay response timeout");
     }
     Err(last_err)
 }
@@ -472,129 +517,69 @@ async fn send_login(
     Ok(())
 }
 
-/// 一次转发的字节统计。
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct ForwardStats {
-    /// 本地 → 远端（上传）。
-    pub up: u64,
-    /// 远端 → 本地（下载）。
-    pub down: u64,
-}
-
-impl ForwardStats {
-    /// 人类可读的一行摘要。
-    pub fn summary(&self) -> String {
-        format!("up={} down={}", human_bytes(self.up), human_bytes(self.down))
-    }
-}
-
-/// 字节数转可读单位（KB / MB / GB）。
-fn human_bytes(n: u64) -> String {
-    const KB: f64 = 1024.0;
-    let f = n as f64;
-    if f < KB {
-        format!("{n}B")
-    } else if f < KB * KB {
-        format!("{:.1}KB", f / KB)
-    } else if f < KB * KB * KB {
-        format!("{:.1}MB", f / (KB * KB))
-    } else {
-        format!("{:.2}GB", f / (KB * KB * KB))
-    }
-}
-
-/// 本地 Framed TCP ↔ 对端 Stream 原始字节泵。
-///
-/// 两个方向独立收尾：一侧读到 EOF 只是「这个方向没有更多数据」，另一方向可能还有
-/// 待发数据（典型场景是 HTTP 客户端 `shutdown(SHUT_WR)` 后仍要读完整响应）。
-/// 早期实现在任一方向 EOF 就直接 `break` 并 drop 整条流，会让对端尚未读走的字节丢失。
-pub(crate) async fn run_forward(
-    mut forward: Framed<TcpStream, BytesCodec>,
-    mut stream: Stream,
-) -> Result<ForwardStats> {
-    let mut stats = ForwardStats::default();
-    let mut local_open = true;
-    let mut remote_open = true;
-    while local_open || remote_open {
-        // 同时监听两端可读事件，哪端有数据就原样搬运到另一端
-        tokio::select! {
-            res = forward.next(), if local_open => {
-                match res {
-                    Some(Ok(bytes)) => {
-                        stats.up += bytes.len() as u64;
-                        if let Err(e) = stream.send_bytes(bytes.into()).await {
-                            log::debug!("upstream write ended: {e}");
-                            local_open = false;
-                            remote_open = false;
-                        }
-                    }
-                    // 本地读端结束（含半关闭）：只结束本方向，另一方向继续搬运。
-                    //
-                    // 注意：这里**不能**向中继流发 FIN。PORT_FORWARD 是 hbbr 上两条
-                    // TCP 的裸字节桥接，对 hbbr 连接 shutdown 会让它拆掉整条桥，
-                    // 反方向响应会全部丢失（实测 174B → 0B）。
-                    Some(Err(e)) => {
-                        log::debug!("local read ended: {e}");
-                        local_open = false;
-                    }
-                    None => local_open = false,
-                }
-            }
-            res = stream.next(), if remote_open => {
-                match res {
-                    Some(Ok(bytes)) => {
-                        stats.down += bytes.len() as u64;
-                        if let Err(e) = forward.send(bytes.freeze()).await {
-                            log::debug!("local write ended: {e}");
-                            local_open = false;
-                            remote_open = false;
-                        }
-                    }
-                    Some(Err(e)) => {
-                        log::debug!("remote read ended: {e}");
-                        remote_open = false;
-                    }
-                    None => remote_open = false,
-                }
-                if !remote_open && local_open {
-                    // 远端不再发数据：关掉本地写端让客户端看到 EOF，
-                    // 但本地仍可能有未读完的数据，所以不结束另一方向。
-                    // 每次 send 已经 flush，这里直接 shutdown 即可。
-                    use tokio::io::AsyncWriteExt;
-                    let _ = forward.get_mut().shutdown().await;
-                }
-            }
-        }
-    }
-    Ok(stats)
-}
+/// 本地 Framed TCP ↔ 对端 Stream 原始字节泵（实现见 [`crate::pump`]，与 agent 侧共用）。
+pub(crate) use crate::pump::forward as run_forward;
 
 /// 读下一帧 RendezvousMessage；跳过途中的 KeyExchange。
-async fn next_rendezvous(conn: &mut Stream, ms: u64) -> Option<RendezvousMessage> {
-    // 最多读 2 帧：如果 hbbs 主动推送了未处理的 KeyExchange 帧，则跳过并读取下一帧业务信令
-    for _ in 0..2 {
-        if let Some(Ok(bytes)) = conn.next_timeout(ms).await {
-            if let Ok(msg) = RendezvousMessage::parse_from_bytes(&bytes) {
-                if matches!(
-                    msg.union,
-                    Some(rendezvous_message::Union::KeyExchange(_))
-                ) {
-                    continue;
-                }
-                return Some(msg);
-            }
+///
+/// - `Ok(Some(msg))`：读到业务信令；
+/// - `Ok(None)`：在 `ms` 内没有可读帧（超时）；
+/// - `Err(e)`：底层连接已断开或帧格式非法，调用方应立即失败而不是继续空等。
+///
+/// `pending` 用于承接 [`secure_rendezvous`] 期间提前读到的非 KeyExchange 帧，
+/// 保证首帧不会被丢弃。
+async fn next_rendezvous(
+    conn: &mut Stream,
+    pending: &mut Option<Bytes>,
+    ms: u64,
+) -> Result<Option<RendezvousMessage>> {
+    // 在总时限内持续读取：跳过 hbbs 主动推送的 KeyExchange，直到拿到业务帧或超时
+    let deadline = std::time::Instant::now() + Duration::from_millis(ms);
+    let mut from_pending = pending.is_some();
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(None);
         }
-        break;
+            let bytes = if from_pending {
+                // 先用掉握手阶段残留的那一帧，不重复等网络
+                from_pending = false;
+                match pending.take() {
+                    Some(b) => b,
+                    None => continue,
+                }
+            } else {
+                let remain = deadline.saturating_duration_since(now).as_millis().max(1) as u64;
+                let Some(res) = conn.next_timeout(remain).await else {
+                    return Ok(None);
+                };
+                // 这里把「连接断开」与「超时」区分开：前者上抛，避免被误报成 punch/relay timeout
+                res.context("rendezvous read")?.freeze()
+            };
+        let msg = match RendezvousMessage::parse_from_bytes(&bytes) {
+            Ok(m) => m,
+            // 非本协议的脏帧：跳过继续等，与官方客户端行为一致
+            Err(e) => {
+                log::debug!("skip unparsable rendezvous frame: {e}");
+                continue;
+            }
+        };
+        if matches!(msg.union, Some(rendezvous_message::Union::KeyExchange(_))) {
+            continue;
+        }
+        return Ok(Some(msg));
     }
-    None
 }
 
 /// 与 hbbs 做可选密钥交换（licence key 为 ed25519 公钥 base64）。
 ///
 /// 支持 KX 的 hbbs 会在 TCP accept 后**立即**下发 KeyExchange，因此这里只做一次短探测：
-/// 收到则完成协商并返回 `Ok(true)`；未收到则视为该服务器未开启信令加密，返回 `Ok(false)`
-/// 继续走明文（与 hbbs 未配置 key 时的行为一致）。避免空等 `READ_TIMEOUT`。
-async fn secure_rendezvous(conn: &mut Stream, key: &str) -> Result<bool> {
+/// 收到则完成协商并返回 `Ok((true, None))`；未收到则视为该服务器未开启信令加密，
+/// 返回 `Ok((false, None))` 继续走明文（与 hbbs 未配置 key 时的行为一致），避免空等 `READ_TIMEOUT`。
+///
+/// 若首帧不是 KeyExchange（某些代理/中间层会先送业务帧），该帧**不会丢弃**，而是随
+/// 第二个返回值回传，由调用方交给 [`next_rendezvous`] 优先消费。
+async fn secure_rendezvous(conn: &mut Stream, key: &str) -> Result<(bool, Option<Bytes>)> {
     let Some(rs_pk) = get_rs_pk(key) else {
         bail!("invalid rendezvous public key");
     };
@@ -603,7 +588,7 @@ async fn secure_rendezvous(conn: &mut Stream, key: &str) -> Result<bool> {
         Ok(Some(Err(e))) => bail!("key exchange read: {e}"),
         Ok(None) => bail!("connection closed during key exchange"),
         // 服务器未下发 KeyExchange：不加密，直接在明文通道上继续信令
-        Err(_) => return Ok(false),
+        Err(_) => return Ok((false, None)),
     };
     if let Ok(msg_in) = RendezvousMessage::parse_from_bytes(&first) {
         if let Some(rendezvous_message::Union::KeyExchange(ex)) = msg_in.union {
@@ -636,10 +621,12 @@ async fn secure_rendezvous(conn: &mut Stream, key: &str) -> Result<bool> {
                     picked,
                 },
             )?;
-            return Ok(true);
+            return Ok((true, None));
         }
     }
-    Ok(false)
+    // 首帧不是 KeyExchange：走明文，但把这一帧原样留给后续信令读取
+    log::debug!("first rendezvous frame is not KeyExchange; keeping it for later");
+    Ok((false, Some(first.freeze())))
 }
 
 /// 校验对端 SignedId，完成会话 kx；无法安全则回落非加密。

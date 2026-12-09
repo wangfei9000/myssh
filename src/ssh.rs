@@ -1,15 +1,23 @@
 //! Shared SSH session helpers.
 
 use std::io::ErrorKind;
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use ssh2::Session;
 
+/// TCP 建连超时。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// SSH 握手 + 认证阶段的超时（认证完成后会清零，避免干扰交互式会话）。
+const HANDSHAKE_TIMEOUT_MS: u32 = 15_000;
+
 /// TCP 连接 `addr` 后做 SSH 握手与密码认证，返回已认证的 `Session`。
 pub fn connect_session(addr: &str, username: &str, password: &str) -> Result<Session> {
-    // 建立底层同步 TCP 连接（peer 模式下连接的是本地 127.0.0.1:<随机端口>）
-    let tcp = TcpStream::connect(addr).with_context(|| format!("tcp {addr}"))?;
+    // 建立底层同步 TCP 连接（peer 模式下连接的是本地 127.0.0.1:<随机端口>）。
+    // 必须带超时：隧道半通时会 TCP connect 成功但对端永不下发 banner，
+    // 无超时会让 spawn_blocking 线程永久阻塞。
+    let tcp = connect_tcp_with_timeout(addr)?;
     // 不设置短 SO_RCVTIMEO：macOS 上超时会以 EAGAIN (os error 35) 暴露给 libssh2，
     // 容易被误判并中断正常的交互式会话。
     // 关闭 Nagle 算法，降低单字符交互按键的延迟。
@@ -18,12 +26,35 @@ pub fn connect_session(addr: &str, username: &str, password: &str) -> Result<Ses
     // 绑定 TCP 流到 libssh2 会话，依次完成 SSH 协议握手与密码认证
     let mut sess = Session::new()?;
     sess.set_tcp_stream(tcp);
-    sess.handshake()?;
-    sess.userauth_password(username, password)?;
+    // 握手与认证阶段设超时，防止对端不响应时无限等待
+    sess.set_timeout(HANDSHAKE_TIMEOUT_MS);
+    sess.handshake().context("ssh handshake")?;
+    sess.userauth_password(username, password)
+        .context("ssh password auth")?;
     if !sess.authenticated() {
         bail!("SSH authentication failed");
     }
+    // 交互阶段不再设超时：非阻塞 + select 自行控制节奏
+    sess.set_timeout(0);
     Ok(sess)
+}
+
+/// 带超时的 TCP 建连：逐个地址尝试，全部失败时把各自的错误一并报告。
+fn connect_tcp_with_timeout(addr: &str) -> Result<TcpStream> {
+    let mut failures: Vec<String> = Vec::new();
+    for sock_addr in addr
+        .to_socket_addrs()
+        .with_context(|| format!("resolve {addr}"))?
+    {
+        match TcpStream::connect_timeout(&sock_addr, CONNECT_TIMEOUT) {
+            Ok(s) => return Ok(s),
+            Err(e) => failures.push(format!("{sock_addr}: {e}")),
+        }
+    }
+    if failures.is_empty() {
+        bail!("`{addr}` resolved to no address");
+    }
+    bail!("tcp {addr} failed: {}", failures.join("; "))
 }
 
 /// 非阻塞读写下可忽略的短暂错误（WouldBlock / EAGAIN，含 Linux 11 与 macOS 35）。

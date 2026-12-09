@@ -13,8 +13,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio_util::codec::{BytesCodec, Framed};
 
-use crate::client::{self, ForwardStats, Target, TunnelOpts};
+use crate::client::{self, Target, TunnelOpts};
 use crate::config::ForwardRule;
+use crate::pump::ForwardStats;
 
 /// 上游连接方式：一期实现 `peer`（经 hbbs/hbbr）与 `direct`（直连）。
 #[derive(Clone, Debug)]
@@ -82,34 +83,37 @@ pub(crate) async fn bind_all(rules: Vec<ForwardRule>, concurrency: usize) -> Res
 }
 
 impl Forwards {
-    /// 启动每规则一个 accept 循环并常驻，直到 Ctrl-C 或全部监听任务异常退出。
+    /// 启动每规则一个 accept 循环并常驻，直到 Ctrl-C 或某个监听任务异常退出。
     pub(crate) async fn serve(self, connector: Connector, connect_timeout_ms: u64) -> Result<()> {
-        let mut handles = Vec::with_capacity(self.listeners.len());
+        if self.listeners.is_empty() {
+            bail!("no listener to serve");
+        }
+        // 用 JoinSet 管理监听任务：既能感知单个任务异常退出，也能在退出时统一 abort
+        let mut set = tokio::task::JoinSet::new();
         for (listener, rt) in self.listeners {
             let connector = connector.clone();
-            handles.push(tokio::spawn(accept_loop(
+            set.spawn(accept_loop(
                 listener,
                 rt,
                 connector,
                 connect_timeout_ms,
-            )));
+            ));
         }
 
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 log::info!("ctrl-c received; stopping port forwards");
             }
-            _ = async {
-                for h in &mut handles {
-                    let _ = h.await;
-                }
-            } => {
-                log::warn!("all forward listeners ended");
-            }
+            // 任一监听任务结束（正常不可能，通常是 panic）就整体停止，
+            // 避免一个端口已经没人 accept 了、进程却还在假装服务。
+            Some(res) = set.join_next() => match res {
+                Ok(()) => log::warn!("a forward listener ended; stopping all port forwards"),
+                Err(e) => log::error!("a forward listener failed: {e}; stopping all port forwards"),
+            },
         }
-        for h in handles {
-            h.abort();
-        }
+        set.abort_all();
+        // 等被 abort 的任务真正收尾，避免日志与进程退出顺序错乱
+        while set.join_next().await.is_some() {}
         Ok(())
     }
 }
@@ -187,18 +191,16 @@ async fn serve_one(
     match connector {
         Connector::Direct => serve_direct(sock, &target, connect_timeout_ms).await,
         Connector::Peer(tunnel) => {
+            // 本地交互式连接关闭 Nagle，降低首包与按键延迟
+            let _ = sock.set_nodelay(true);
             let mut framed = Framed::new(sock, BytesCodec::new());
-            let res = tokio::time::timeout(
+            let stream = tokio::time::timeout(
                 Duration::from_millis(connect_timeout_ms),
                 client::connect_and_login(tunnel, &target, connect_timeout_ms, &mut framed),
             )
             .await
             .map_err(|_| anyhow::anyhow!("tunnel/login timeout after {connect_timeout_ms}ms"))??;
-            match res {
-                Some(stream) => client::run_forward(framed, stream).await,
-                // 登录完成前本地一端先断开
-                None => Ok(ForwardStats::default()),
-            }
+            client::run_forward(framed, stream).await
         }
     }
 }
@@ -218,6 +220,8 @@ async fn serve_direct(
     .map_err(|_| anyhow::anyhow!("connect {addr} timeout"))?
     .with_context(|| format!("connect {addr}"))?;
     let _ = remote.set_nodelay(true);
+    // 本地侧同样关闭 Nagle，保证交互式小包不会被攒批
+    let _ = local.set_nodelay(true);
     let (mut lr, mut lw) = local.into_split();
     let (mut rr, mut rw) = remote.into_split();
     // 双向拷贝；任一侧读结束都要向对侧写端 shutdown，否则对端会一直等（半关闭未传递）

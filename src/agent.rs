@@ -24,8 +24,8 @@ use crate::hbb::rendezvous_proto::{
     RelayResponse, RendezvousMessage, RequestRelay,
 };
 use crate::hbb::util::{get_uuid, hostname, timeout, username};
+use crate::pump;
 use bytes::Bytes;
-use futures::{SinkExt, StreamExt};
 use protobuf::Message as _;
 use rd_net::{
     socket_client::{check_port, connect_tcp, new_udp_for},
@@ -33,7 +33,7 @@ use rd_net::{
     udp::FramedSocket,
     Stream,
 };
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::OsRng, Rng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sodiumoxide::crypto::{box_, sign};
@@ -43,6 +43,17 @@ use tokio_util::codec::{BytesCodec, Framed};
 use uuid::Uuid;
 
 const VERSION: &str = "1.4.0";
+
+/// 单条隧道允许的登录窗口（从下发 Hash 开始计时，不随重试延长）。
+const LOGIN_WINDOW: Duration = Duration::from_secs(5 * 60);
+/// 单条连接允许的密码失败次数上限，超过即断开（防止在线爆破）。
+const MAX_LOGIN_FAILURES: u32 = 5;
+
+/// 第 `failures` 次失败后的退避：1s、2s、4s、8s（上限 8s）。
+fn login_backoff(failures: u32) -> Duration {
+    let secs = 1u64 << failures.saturating_sub(1).min(3);
+    Duration::from_secs(secs.min(8))
+}
 
 #[derive(Clone, Debug)]
 pub struct AgentOptions {
@@ -124,6 +135,9 @@ async fn register_loop(opts: &AgentOptions, identity: &Identity) -> Result<()> {
     let mut last_register_sent = Instant::now();
     let mut last_register_resp: Option<Instant> = None;
     let mut timer = interval(Duration::from_secs(1));
+    // `interval` 的首个 tick 立即就绪：先消费掉，否则进入 select! 的瞬间会
+    // 因 last_register_resp 仍为 None 而紧接着再发一次 RegisterPk（hbbs 会判 TOO_FREQUENT）。
+    timer.tick().await;
 
     loop {
         tokio::select! {
@@ -207,10 +221,11 @@ async fn register_loop(opts: &AgentOptions, identity: &Identity) -> Result<()> {
             }
             // 2. 每秒检查心跳间隔（15s）与回执超时（3s），触发重注册或保活
             _ = timer.tick() => {
-                let expired = last_register_resp
-                    .map(|x| x.elapsed().as_millis() as i64 >= REG_INTERVAL)
-                    .unwrap_or(true);
-                let timeout = last_register_sent.elapsed().as_millis() as i64 >= 3_000
+                // 以「上次发送」为基准判断是否到保活周期：回执还没来时不能算已过期，
+                // 否则刚发完 RegisterPk 的下一拍就会再发一次（hbbs 会判 TOO_FREQUENT）。
+                let since_sent = last_register_sent.elapsed();
+                let expired = since_sent >= Duration::from_millis(REG_INTERVAL as u64);
+                let timeout = since_sent >= Duration::from_secs(3)
                     && last_register_resp
                         .map(|r| r < last_register_sent)
                         .unwrap_or(true);
@@ -462,9 +477,11 @@ async fn serve_port_forward(
         stream.is_secured()
     );
 
-    let mut forward_addr = format!("{}:{}", opts.forward_host, opts.forward_port);
-    // 预留 5 分钟登录窗口，兼容官方 RustDesk 客户端弹窗输入/重试密码
-    let mut deadline = Instant::now() + Duration::from_secs(5 * 60);
+    // 登录窗口固定：不再随每次失败重置，否则等于给爆破者一个永久窗口。
+    // 长度仍保留 5 分钟，兼容官方 RustDesk 客户端弹窗输入/重试密码。
+    let deadline = Instant::now() + LOGIN_WINDOW;
+    // 本连接已失败次数：超过上限直接断开，防止在线猜密码
+    let mut failures: u32 = 0;
 
     loop {
         if Instant::now() > deadline {
@@ -507,7 +524,8 @@ async fn serve_port_forward(
                             );
                         }
                         // 2. 密码校验：空密码回 "Empty Password"、错密码回 "Wrong Password"，
-                        //    且保持连接不断开，方便官方客户端继续重发 LoginRequest
+                        //    且保持连接不断开，方便官方客户端继续重发 LoginRequest。
+                        //    但失败次数与登录窗口都是固定上限，避免在线爆破。
                         if opts.password.is_empty() {
                             send_login_error(&mut stream, "Empty Password").await?;
                             log::warn!("server.toml password is empty");
@@ -516,16 +534,21 @@ async fn serve_port_forward(
                         if lr.password.is_empty() {
                             log::info!("controller sent empty password; asking for input");
                             send_login_error(&mut stream, "Empty Password").await?;
-                            deadline = Instant::now() + Duration::from_secs(5 * 60);
                             continue;
                         }
                         if !verify_password(&opts.password, &salt, &challenge, &lr.password) {
+                            failures += 1;
                             log::warn!(
-                                "wrong password from {}; waiting for re-input",
+                                "wrong password from {} ({failures}/{MAX_LOGIN_FAILURES}); waiting for re-input",
                                 lr.username
                             );
+                            if failures >= MAX_LOGIN_FAILURES {
+                                let _ = send_login_error(&mut stream, "Too many attempts").await;
+                                bail!("too many wrong passwords from a single connection");
+                            }
+                            // 每次失败后短暂退避，进一步压低爆破速率
+                            tokio::time::sleep(login_backoff(failures)).await;
                             send_login_error(&mut stream, "Wrong Password").await?;
-                            deadline = Instant::now() + Duration::from_secs(5 * 60);
                             continue;
                         }
                         // 3. 仅接受 PortForward（TCP 隧道）登录，拒绝桌面/文件传输等其他会话类型；
@@ -550,11 +573,15 @@ async fn serve_port_forward(
                                 "controller asked for port-forward mux; answering legacy raw pipe"
                             );
                         }
-                        forward_addr = format!("{}:{}", pf.host, pf.port);
+                        let forward_addr = format!("{}:{}", pf.host, pf.port);
 
                         // 4. 连接本机被转发服务（默认 127.0.0.1:22 sshd），超时 3 秒
                         let local = match timeout(3000, TcpStream::connect(&forward_addr)).await {
-                            Ok(Ok(s)) => s,
+                            Ok(Ok(s)) => {
+                                // 交互式流量：关闭 Nagle，避免小包被攒批导致按键延迟
+                                let _ = s.set_nodelay(true);
+                                s
+                            }
                             Ok(Err(e)) => {
                                 send_login_error(
                                     &mut stream,
@@ -596,8 +623,11 @@ async fn serve_port_forward(
                         // 6. 切为原始字节透传模式，开始双向转发本机服务 ↔ 中继流
                         log::info!("authorized; raw forward ↔ {forward_addr}");
                         stream.set_raw();
-                        let mut forward = Framed::new(local, BytesCodec::new());
-                        return run_forward(&mut forward, &mut stream).await;
+                        let forward = Framed::new(local, BytesCodec::new());
+                        // 与控制端共用同一份双向泵：单向 EOF 只结束该方向，不拆整条隧道
+                        let stats = pump::forward(forward, stream).await?;
+                        log::info!("forward to {forward_addr} ended: {}", stats.summary());
+                        return Ok(());
                     }
                     Some(message::Union::TestDelay(t)) => {
                         let mut out = Message::new();
@@ -619,30 +649,6 @@ async fn send_login_error(stream: &mut Stream, err: &str) -> Result<()> {
         ..Default::default()
     });
     stream.send(&msg).await?;
-    Ok(())
-}
-
-/// 本地 TCP（sshd 等）与中继 Stream 之间的原始字节双向转发。
-async fn run_forward(
-    forward: &mut Framed<TcpStream, BytesCodec>,
-    stream: &mut Stream,
-) -> Result<()> {
-    loop {
-        tokio::select! {
-            res = forward.next() => {
-                match res {
-                    Some(Ok(bytes)) => stream.send_bytes(bytes.into()).await?,
-                    _ => break,
-                }
-            }
-            res = stream.next() => {
-                match res {
-                    Some(Ok(bytes)) => forward.send(bytes.freeze()).await?,
-                    _ => break,
-                }
-            }
-        }
-    }
     Ok(())
 }
 
@@ -740,8 +746,8 @@ fn save_identity(
 ) -> Result<()> {
     let file = IdentityFile {
         id: id.to_owned(),
-        sk: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &sk.0),
-        pk: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &pk.0),
+        sk: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, sk.0),
+        pk: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, pk.0),
         uuid: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, uuid),
     };
     std::fs::write(path, serde_json::to_string_pretty(&file)?)?;
@@ -768,10 +774,11 @@ fn clone_identity(id: &Identity) -> Identity {
 /// 生成 Hash 用的随机 salt / challenge。
 fn random_alnum(len: usize) -> String {
     const CHARS: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut rng = OsRng;
     let mut out = String::with_capacity(len);
     for _ in 0..len {
-        let i = (OsRng.next_u32() as usize) % CHARS.len();
-        out.push(CHARS[i] as char);
+        // `gen_range` 内部做拒绝采样，避免 `% 62` 带来的取模偏置
+        out.push(CHARS[rng.gen_range(0..CHARS.len())] as char);
     }
     out
 }

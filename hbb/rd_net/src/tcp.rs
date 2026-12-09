@@ -10,7 +10,7 @@ use sodiumoxide::crypto::{
     secretbox::{self, Key, Nonce},
 };
 use std::{
-    io::{self, Error, ErrorKind},
+    io::{self, Error},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     task::{Context, Poll},
@@ -97,19 +97,38 @@ impl FramedStream {
         local_addr: Option<SocketAddr>,
         ms_timeout: u64,
     ) -> ResultType<Self> {
-        for remote_addr in lookup_host(&remote_addr).await? {
-            let local = local_addr.unwrap_or_else(|| any_listen_addr(remote_addr.is_ipv4()));
-            if let Ok(socket) = new_socket(local, true) {
-                if let Ok(Ok(stream)) = timeout(ms_timeout, socket.connect(remote_addr)).await {
+        let addrs = lookup_host(&remote_addr).await?;
+        // 记录每个候选地址的失败原因：排障时才能区分「DNS 只给了一个地址且超时」
+        // 与「多地址轮流失败」，而不是只看到一句笼统的 Failed to connect。
+        let mut failures: Vec<String> = Vec::new();
+        for addr in addrs {
+            let local = local_addr.unwrap_or_else(|| any_listen_addr(addr.is_ipv4()));
+            let socket = match new_socket(local, true) {
+                Ok(s) => s,
+                Err(e) => {
+                    failures.push(format!("bind {local}: {e}"));
+                    continue;
+                }
+            };
+            match timeout(ms_timeout, socket.connect(addr)).await {
+                Ok(Ok(stream)) => {
                     stream.set_nodelay(true).ok();
                     return Ok(Self(
                         Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
                         None,
                     ));
                 }
+                Ok(Err(e)) => failures.push(format!("connect {addr}: {e}")),
+                Err(_) => failures.push(format!("connect {addr}: timeout after {ms_timeout}ms")),
             }
         }
-        anyhow::bail!(format!("Failed to connect to {remote_addr}"));
+        if failures.is_empty() {
+            anyhow::bail!("{remote_addr} resolved to no address");
+        }
+        anyhow::bail!(
+            "Failed to connect to {remote_addr}: {}",
+            failures.join("; ")
+        );
     }
 
     /// 切换为原始字节透传模式：同时关闭帧头与外层 secretbox 加密（认证后由上层 SSH 加密）。
@@ -163,11 +182,9 @@ impl FramedStream {
     /// 带毫秒超时的 `next()`，超时返回 `None`。
     #[inline]
     pub async fn next_timeout(&mut self, ms: u64) -> Option<Result<BytesMut, Error>> {
-        if let Ok(res) = timeout(ms, self.next()).await {
-            res
-        } else {
-            None
-        }
+        // 超时与「流结束」都必须返回 None；`unwrap_or_default()` 恰好把
+        // `Err(Elapsed)` 折成 None，同时保留 `Ok(None)`。
+        timeout(ms, self.next()).await.unwrap_or_default()
     }
 
     /// 启用 KX v0 加密（收发共用同一密钥）。
@@ -281,7 +298,7 @@ impl Encrypt {
                 bytes.put_slice(&res);
                 Ok(())
             }
-            Err(()) => Err(Error::new(ErrorKind::Other, "decryption error")),
+            Err(()) => Err(Error::other("decryption error")),
         }
     }
 

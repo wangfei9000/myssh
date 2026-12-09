@@ -76,6 +76,10 @@ async fn test_target(target: &str) -> ResultType<SocketAddr> {
 }
 
 /// 解析目标地址并按其地址族（IPv4/IPv6）绑定对应的本地直连 UDP Socket。
+///
+/// 这里刻意先用 [`test_target`] 做一次短 TCP 探测，而不是直接取 DNS 首条结果：
+/// 当域名同时解析出 AAAA 与 A 记录、而本机 IPv6 实际不通时，直接采用首条地址
+/// 会让后续 UDP 注册静默失败；探测能在 1s 内挑出真正可达的地址族。
 #[inline]
 pub async fn new_udp_for(
     target: &str,

@@ -22,6 +22,12 @@ enum DecodeState {
     Data(usize),
 }
 
+impl Default for BytesCodec {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BytesCodec {
     pub fn new() -> Self {
         Self {
@@ -29,7 +35,6 @@ impl BytesCodec {
             raw: false,
         }
     }
-
     /// 切为原始字节透传模式（不再读写 RustDesk 帧头，供 PORT_FORWARD 认证后使用）。
     pub fn set_raw(&mut self) {
         self.raw = true;

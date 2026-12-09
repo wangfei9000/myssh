@@ -1,12 +1,40 @@
 //! Interactive SSH shell over an already-authenticated session address.
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use ssh2::Session;
 
 use crate::ssh::{connect_session, is_again, is_disconnect};
+
+/// 空闲时两次 stdin 轮询之间的最大间隔（毫秒）。
+///
+/// 有数据流动时间隔立刻回落到 1ms，保证按键/回显低延迟；完全空闲时逐级放大到
+/// 15ms，把从 200 次/秒的空转唤醒降到约 66 次/秒。
+///
+/// 代价：完全空闲时远端新输出的发现最多延迟 15ms。交互式 shell 通常是
+/// 「输入 → 输出」的请求响应模式，该延迟远小于任何真实网络 RTT，因此可忽略。
+const IDLE_POLL_MAX_MS: i64 = 15;
+
+/// `SIGWINCH` 置位标记：终端窗口尺寸变化时由信号处理器置 true。
+static WINDOW_CHANGED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_sigwinch(_sig: libc::c_int) {
+    // 信号处理器内只做原子写入，满足 async-signal-safe 要求
+    WINDOW_CHANGED.store(true, Ordering::Relaxed);
+}
+
+/// 注册 `SIGWINCH`：失败不致命，只是窗口缩放不会同步到远端。
+fn install_winch_handler() {
+    unsafe {
+        libc::signal(
+            libc::SIGWINCH,
+            on_sigwinch as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        );
+    }
+}
 
 /// 连上 `addr` 后进入交互式 SSH shell（阻塞，应在 `spawn_blocking` 中调用）。
 pub fn interactive_shell(addr: &str, username: &str, password: &str) -> Result<()> {
@@ -17,7 +45,7 @@ pub fn interactive_shell(addr: &str, username: &str, password: &str) -> Result<(
 /// 申请 PTY、开 shell，在 raw 模式下双向泵 stdin/stdout ↔ SSH channel。
 fn run_shell(sess: Session) -> Result<()> {
     // 获取本地终端窗口尺寸，用于在远端申请匹配大小的伪终端（PTY）
-    let (cols, rows) = tty_size();
+    let (mut cols, mut rows) = tty_size();
     let mut channel = sess.channel_session()?;
     // 申请 xterm-256color 伪终端，支持彩色输出、光标控制及 vim/top 等全屏程序
     channel
@@ -27,6 +55,8 @@ fn run_shell(sess: Session) -> Result<()> {
     channel.shell().context("shell")?;
     // 切换为非阻塞模式：单线程循环需同时处理远端输出与本地输入，避免读 channel 卡死
     sess.set_blocking(false);
+    // 窗口缩放时把本地 cols/rows 同步给远端 PTY（vim/top 等全屏程序依赖它）
+    install_winch_handler();
 
     // 进入终端 raw 模式（关闭回显、行缓冲与 Ctrl-C 信号拦截，逐字节直传远端）
     // 下划线命名 `_raw` 保留守卫直到函数返回，触发 Drop 自动恢复原终端状态
@@ -40,8 +70,13 @@ fn run_shell(sess: Session) -> Result<()> {
     // libssh2 的 socket 层错误。这类错误等同「会话已结束」，按正常退出处理。
     // `aborted` 标记会话是否在未观察到 EOF 的情况下被断开，用于决定是否还要
     // 走一次可能阻塞的优雅关闭。
+    // 自适应轮询间隔：有数据时 1ms（按键低延迟），持续空闲时放大到 IDLE_POLL_MAX_MS
+    let mut poll_ms = 1i64;
     let mut aborted = false;
     'session: loop {
+        // 是否有数据流动（用于决定下一轮是保持低延迟还是加大空闲间隔）
+        let mut active = false;
+
         // 1. 远端 → 本地：非阻塞读取 SSH 输出并立刻刷新到 stdout
         match channel.read(&mut out_buf) {
             Ok(0) => {
@@ -50,6 +85,7 @@ fn run_shell(sess: Session) -> Result<()> {
                 }
             }
             Ok(n) => {
+                active = true;
                 stdout.write_all(&out_buf[..n])?;
                 let _ = stdout.flush();
             }
@@ -66,8 +102,8 @@ fn run_shell(sess: Session) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
 
-        // 2. 本地 → 远端：用 select 等待 stdin 最多 5ms（既保证按键及时响应，又避免死循环空转占满 CPU）
-        if stdin_ready(5)? {
+        // 2. 本地 → 远端：用 select 等待 stdin，超时随空闲程度自适应
+        if stdin_ready(poll_ms)? {
             match stdin.read(&mut in_buf) {
                 Ok(0) => {
                     // 本地 stdin 到达 EOF，通知远端关闭输入流并结束会话
@@ -75,6 +111,7 @@ fn run_shell(sess: Session) -> Result<()> {
                     break;
                 }
                 Ok(n) => {
+                    active = true;
                     // 非阻塞写可能只发送部分字节或遇到 EAGAIN，需循环直到全部写入完成
                     let mut off = 0;
                     while off < n {
@@ -99,6 +136,25 @@ fn run_shell(sess: Session) -> Result<()> {
                 Err(e) => return Err(e.into()),
             }
         }
+
+        // 3. 终端窗口被缩放：把新的 cols/rows 同步给远端 PTY，
+        //    否则 vim/top 之类全屏程序会按旧尺寸绘制，出现错位或截断。
+        if WINDOW_CHANGED.swap(false, Ordering::Relaxed) {
+            let (new_cols, new_rows) = tty_size();
+            if (new_cols, new_rows) != (cols, rows) {
+                let _ = channel.request_pty_size(new_cols, new_rows, None, None);
+                cols = new_cols;
+                rows = new_rows;
+            }
+            active = true;
+        }
+
+        // 4. 自适应空闲退避：这一轮有任何活动就回到 1ms，否则逐步放大间隔
+        poll_ms = if active {
+            1
+        } else {
+            (poll_ms * 2).min(IDLE_POLL_MAX_MS)
+        };
 
         // 远端 shell 已退出（发送 EOF）时跳出循环
         if channel.eof() {
